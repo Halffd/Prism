@@ -2,6 +2,7 @@
 
 import { createContext, useContext, useEffect, useState, ReactNode } from 'react';
 import {
+  isAuthAbortError,
   supabaseAuthService,
   type AuthUser,
   type AuthResult
@@ -30,39 +31,52 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const router = useRouter();
 
   useEffect(() => {
-    // Initialize with current user if available
-    const initializeUser = async () => {
-      const sessionResult = await supabaseAuthService.getCurrentSession();
-      if (sessionResult) {
-        const currentUser = await supabaseAuthService.getCurrentUser();
-        if (currentUser) {
-          setUser(currentUser);
-        }
-      }
-      setLoading(false);
-    };
+    let cancelled = false;
 
-    initializeUser();
-
-    // Subscribe to authentication state changes
-    const { data: { subscription } } = supabaseAuthService.onAuthStateChange((event, session) => {
-      if (event === 'SIGNED_IN' && session?.user) {
-        const mappedUser: AuthUser = {
-          id: session.user.id,
-          email: session.user.email || '',
-          displayName: session.user.user_metadata?.full_name || session.user.email?.split('@')[0] || 'Anonymous User',
-          avatarUrl: session.user.user_metadata?.avatar_url || '',
-          emailVerified: session.user.email_confirmed_at ? true : false
-        };
-        setUser(mappedUser);
+    // Subscribe before initialization so an `INITIAL_SESSION` event can
+    // populate the user even if the lock-protected read below is delayed.
+    const { data } = supabaseAuthService.onAuthStateChange((event, session) => {
+      if (cancelled) return;
+      if (
+        (event === 'SIGNED_IN' ||
+          event === 'INITIAL_SESSION' ||
+          event === 'TOKEN_REFRESHED' ||
+          event === 'USER_UPDATED') &&
+        session?.user
+      ) {
+        setUser(supabaseAuthService.mapUser(session.user));
       } else if (event === 'SIGNED_OUT') {
         setUser(null);
       }
     });
+    const subscription = data?.subscription;
+
+    // Initialize with current user if available. A slow or aborted auth
+    // read must not leave the page stuck in `loading` or surface an
+    // unhandled promise rejection.
+    const initializeUser = async () => {
+      try {
+        const session = await supabaseAuthService.getCurrentSession();
+        if (!cancelled && session?.user) {
+          setUser(supabaseAuthService.mapUser(session.user));
+        }
+      } catch (error) {
+        if (!isAuthAbortError(error)) {
+          console.warn('Failed to initialize authentication:', error);
+        }
+      } finally {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      }
+    };
+
+    initializeUser();
 
     // Clean up subscription
     return () => {
-      subscription.unsubscribe();
+      cancelled = true;
+      subscription?.unsubscribe();
     };
   }, []);
 

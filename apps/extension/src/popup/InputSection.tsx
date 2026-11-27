@@ -131,7 +131,7 @@ export const InputSection: React.FC<InputSectionProps> = ({
             setSendSelectedText(!sendSelectedText);
             setTextSelectionMode(!textSelectionMode);
           }}
-          title="Include selected text in your message (Ctrl+Shift+T or Shift+1)"
+          title="Include selected text in your message (Ctrl+Shift+M or Shift+1)"
         >
           📝
         </button>

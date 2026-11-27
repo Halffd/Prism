@@ -243,7 +243,9 @@ export function bindAgentConsole(core: WasmCore): AgentConsole {
       clampedToolCall(core, advertised, tool),
     listSubagents: () => subagents(core),
     resolveSubagentModel: (name, sessionModel = '', providerDefault = null) => {
-      const spec = subagents(core).find((s) => s.name === name);
+      const spec = subagents(core).find(
+        (s: { name: string }) => s.name === name,
+      );
       if (!spec) {
         return null;
       }

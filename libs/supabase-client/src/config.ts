@@ -1,5 +1,6 @@
 // Supabase configuration
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
+import { extensionLock, isExtensionPage } from './lock';
 
 export interface SupabaseConfig {
   url: string;
@@ -23,6 +24,9 @@ export const supabaseClient: SupabaseClient = createClient(
       autoRefreshToken: true,
       persistSession: true,
       detectSessionInUrl: true,
+      // Extension pages share the auth lock; a stuck refresh in one page
+      // must not abort auth in another page.
+      ...(isExtensionPage() ? { lock: extensionLock } : {}),
     },
     global: {
       headers: {

@@ -12,13 +12,19 @@ const createIframeStyles = () => {
     z-index: 999998;
     background: var(--surface, #141218);
     border: none;
-    width: 400px;
-    height: 600px;
+    /* Sized in viewport units, not pixels: a fixed 400x600 leaves the
+       transcript and the composer fighting for space on a modern
+       display. 62vw/78vh fills a 1280px viewport comfortably and still
+       leaves the page usable, and it scales with the window. */
+    width: 62vw;
+    height: 78vh;
+    max-width: 1100px;
+    max-height: 900px;
     box-shadow: 0 0 30px rgba(15, 13, 19, 0.4);
     border-radius: var(--radius-xl, 16px);
     overflow: hidden;
-    min-width: 300px;
-    min-height: 200px;
+    min-width: 420px;
+    min-height: 320px;
     color: var(--on-surface, #E7E0E9);
     font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
     transform: translateY(20px);

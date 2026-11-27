@@ -2105,7 +2105,7 @@ export function Settings({ onClose }: SettingsProps) {
                     }
                   }}
                   className="form-control"
-                  placeholder="e.g., Ctrl+Shift+T"
+                  placeholder="e.g., Ctrl+Shift+M"
                 />
                 <label className="hotkey-enabled-toggle">
                   <input

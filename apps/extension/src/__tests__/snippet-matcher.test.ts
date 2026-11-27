@@ -101,7 +101,60 @@ describe('Hotkey combination matching', () => {
       shiftKey: true,
     };
 
-    expect(combinationMatchesEvent('Ctrl+Shift+T', event)).toBe(true);
+    // Ctrl+Shift+T is the browser's own "reopen last closed tab": the page
+    // never sees it, so an extension binding on it would suppress a key
+    // the user expects to reach the browser.
+    expect(combinationMatchesEvent('Ctrl+Shift+T', event)).toBe(false);
+
+    // A combination the browser does not reserve still matches.
+    const unreserved = {
+      key: 'm',
+      ctrlKey: true,
+      metaKey: false,
+      altKey: false,
+      shiftKey: true,
+    };
+    expect(combinationMatchesEvent('Ctrl+Shift+M', unreserved)).toBe(true);
+  });
+
+  test('never claims a combination the browser reserves', () => {
+    const eventFor = (key: string, ctrl = true, shift = true) => ({
+      key,
+      ctrlKey: ctrl,
+      metaKey: false,
+      altKey: false,
+      shiftKey: shift,
+    });
+
+    // Chrome/Edge/Safari intercept these before any page listener runs.
+    for (const reserved of ['t', 'n', 'w', 'q', 'a', 'z', 'y']) {
+      expect(
+        combinationMatchesEvent(`Ctrl+Shift+${reserved.toUpperCase()}`, eventFor(reserved)),
+      ).toBe(false);
+    }
+
+    // Ctrl+Q / Ctrl+W are reserved without the shift as well.
+    for (const reserved of ['q', 'w']) {
+      expect(
+        combinationMatchesEvent(`Ctrl+${reserved.toUpperCase()}`, eventFor(reserved, true, false)),
+      ).toBe(false);
+    }
+
+    // Ctrl+Q is reserved without the shift as well.
+    expect(
+      combinationMatchesEvent('Ctrl+Q', eventFor('q', true, false)),
+    ).toBe(false);
+
+    // Modifier-free bindings the page legitimately owns still match.
+    expect(
+      combinationMatchesEvent('Alt+K', {
+        key: 'k',
+        ctrlKey: false,
+        metaKey: false,
+        altKey: true,
+        shiftKey: false,
+      }),
+    ).toBe(true);
   });
 
   test('does not match when a modifier is missing', () => {

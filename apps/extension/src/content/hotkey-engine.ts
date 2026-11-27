@@ -6,8 +6,11 @@
  *
  * 1. Expands snippets when their trigger is typed (Blaze's core snippet
  *    behaviour), and
- * 2. Runs hotkey bindings — `Ctrl+Shift+T` and friends — anywhere on the
- *    page, not just inside the extension popup.
+ * 2. Runs hotkey bindings — `Ctrl+Shift+M` and friends — anywhere on the
+ *    page, not just inside the extension popup. Combinations the browser
+ *    reserves (`Ctrl+Shift+T`, `Ctrl+Shift+W`, …) are never matched, so
+ *    the browser keeps them and the extension never suppresses a key the
+ *    page cannot receive in the first place.
  *
  * The engine mirrors Blaze's approach: listeners are attached in the
  * capture phase so the extension sees the keystroke before the page does,

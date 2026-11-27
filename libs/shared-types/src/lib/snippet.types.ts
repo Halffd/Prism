@@ -177,6 +177,49 @@ export function combinationMatchesEvent(
     event.key.toLowerCase() === key &&
     gotCtrl === wantsCtrl &&
     gotAlt === wantsAlt &&
-    gotShift === wantsShift
+    gotShift === wantsShift &&
+    // Never claim a combination the browser owns: the page cannot
+    // receive them at all, so "matching" would mean the extension
+    // preventDefault()s a key the user expects to reach the browser —
+    // e.g. Ctrl+Shift+T (reopen last closed tab), Ctrl+Shift+N
+    // (new window), Ctrl+Shift+W (close window), Ctrl+Shift+Q
+    // (quit). Safari and Chrome additionally hand these to the browser
+    // before a content script's capture-phase listener runs, so the
+    // binding silently never fires while the default is suppressed.
+    !isBrowserReservedCombination(wantsCtrl, wantsAlt, wantsShift, key)
   );
+}
+
+/**
+ * Combinations the browser reserves for its own UI, keyed by the
+ * modifiers the combination carries.
+ *
+ * `ctrl+t` and friends are deliberately absent: tabs are page-level
+ * chrome the browser can be told to yield, whereas the list below is
+ * the set Chrome/Edge/Safari intercept before any page sees them.
+ */
+const BROWSER_RESERVED_KEYS: Record<string, readonly string[]> = {
+  // Ctrl+Shift: window and tab restoration, the ones users type most.
+  'ctrl+shift': ['t', 'n', 'w', 'q', 'a', 'z', 'y', 'del'],
+  // Ctrl alone: close/quit and the page-level shortcuts a page also
+  // claims (w, q), plus t/n only when combined with a shift above.
+  ctrl: ['q', 'w'],
+  // Cmd on macOS mirrors the ctrl set.
+  meta: ['q', 'w'],
+};
+
+/** True when the combination belongs to the browser, not the page. */
+function isBrowserReservedCombination(
+  wantsCtrl: boolean,
+  wantsAlt: boolean,
+  wantsShift: boolean,
+  key: string,
+): boolean {
+  const modifier = [
+    wantsCtrl ? 'ctrl' : '',
+    wantsShift ? 'shift' : '',
+  ]
+    .filter(Boolean)
+    .join('+');
+  return BROWSER_RESERVED_KEYS[modifier]?.includes(key) ?? false;
 }

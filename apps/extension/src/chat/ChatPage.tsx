@@ -7,6 +7,9 @@ import { atomDark } from 'react-syntax-highlighter/dist/esm/styles/prism';
 import { MermaidRenderer, Icon } from '@prism/ui-components';
 import { UnifiedAIClient } from '@prism/api-client';
 import { selectAutoModel } from '@prism/ai-core';
+import { ModelSelector } from '../components/ModelSelector';
+import { customModelOptions } from './custom-model';
+import { resolveModels, withSelectedModel } from '../popup/model-cache';
 import {
   saveChatHistory,
   loadChatHistory,
@@ -26,6 +29,8 @@ import {
   setChatSelectedProvider as setSelectedProvider,
   updateAIConfig as updateAIConfigAction,
   setAIConfig,
+  setAvailableModels,
+  setFetchingModels,
   setGroupChatActive,
   setSpeakingCharacter,
   setAddressedCharacters,
@@ -133,6 +138,42 @@ export function ChatPage() {
   const { config: reduxAIConfig } = useSelector(
     (state: RootState) => state.aiConfig,
   );
+
+  /**
+   * Fill the shared model list for a config.
+   *
+   * The popup already fetches into `state.aiConfig`, but the chat page
+   * can be opened first (or in its own tab), and a selector with nothing
+   * in it is the bug this replaces. The custom-model branch comes first
+   * because a custom endpoint's models are not the hosted provider's.
+   *
+   * A failed fetch (no key, offline, provider down) leaves the previously
+   * cached list in place rather than emptying the selector, so the user
+   * can still pick a model offline.
+   */
+  const fetchModelsFor = async (config: AIConfig) => {
+    const customOptions = customModelOptions(config);
+    if (customOptions.length > 0) {
+      dispatch(setAvailableModels(customOptions));
+      return;
+    }
+    dispatch(setFetchingModels(true));
+    try {
+      const { models } = await resolveModels(config, async (current) => {
+        const client = new UnifiedAIClient({
+          aiConfig: current,
+          prismApiUrl: current.apiUrl,
+        });
+        return client.getAvailableModels();
+      });
+      dispatch(setAvailableModels(withSelectedModel(models, config.model)));
+    } catch {
+      // resolveModels has already fallen back to the cache; if even that
+      // failed, keep whatever the store holds instead of clearing it.
+    } finally {
+      dispatch(setFetchingModels(false));
+    }
+  };
   const lowSpecMode = reduxAIConfig.lowSpecMode === true;
   const { context: reduxContext } = useSelector(
     (state: RootState) => state.context,
@@ -278,16 +319,19 @@ export function ChatPage() {
             aiConfig: config,
             prismApiUrl: config.apiUrl,
           });
+          void fetchModelsFor(config);
         } catch (error) {
           console.error('Failed to load AI config, using default:', error);
           dispatch(setAIConfig(defaultAIConfig));
           dispatch(setSelectedProvider(defaultAIConfig.provider));
           client = new UnifiedAIClient({ aiConfig: defaultAIConfig });
+          void fetchModelsFor(defaultAIConfig);
         }
       } else {
         dispatch(setAIConfig(defaultAIConfig));
         dispatch(setSelectedProvider(defaultAIConfig.provider));
         client = new UnifiedAIClient({ aiConfig: defaultAIConfig });
+        void fetchModelsFor(defaultAIConfig);
       }
     });
 
@@ -299,6 +343,14 @@ export function ChatPage() {
     // chats the user was last working in.
     void restoreChatTabs();
   }, [dispatch]);
+
+  // Switching provider must refill the model list: the models one
+  // provider serves are not another's, and a stale list would offer models
+  // the new provider would reject.
+  useEffect(() => {
+    if (!reduxSelectedProvider) return;
+    void fetchModelsFor({ ...reduxAIConfig, provider: reduxSelectedProvider });
+  }, [reduxSelectedProvider]);
 
   useEffect(() => {
     scrollToBottom();
@@ -1364,6 +1416,8 @@ export function ChatPage() {
             <option value="openrouter">OpenRouter</option>
             <option value="poe">Poe</option>
           </select>
+
+          <ModelSelector />
 
           <button
             onClick={() => {

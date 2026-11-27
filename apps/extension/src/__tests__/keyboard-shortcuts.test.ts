@@ -99,7 +99,7 @@ describe('Content Script Keyboard Shortcuts', () => {
         name: 'Test Prompt',
         content: 'This is a test prompt',
         category: 'Testing',
-        keyboardShortcut: 'Ctrl+Shift+T',
+        keyboardShortcut: 'Ctrl+Shift+M',
         createdAt: Date.now(),
       },
     ];
@@ -109,7 +109,7 @@ describe('Content Script Keyboard Shortcuts', () => {
       ),
     );
 
-    pressKey({ key: 't', ctrlKey: true, shiftKey: true });
+    pressKey({ key: 'm', ctrlKey: true, shiftKey: true });
     await settle();
 
     expect(mockSendMessage).toHaveBeenCalledWith({

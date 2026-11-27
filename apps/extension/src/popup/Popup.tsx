@@ -74,7 +74,11 @@ import {
   loadProviderOptions,
   type ProviderOption,
 } from './provider-catalog';
-import { modelsForProvider, resolveModels } from './model-cache';
+import {
+  modelsForProvider,
+  resolveModels,
+  withSelectedModel,
+} from './model-cache';
 import { loadBackupSettings, runBackupNow } from './auto-backup';
 
 // Initialize with default settings - will be overridden by stored settings
@@ -90,18 +94,6 @@ const defaultAIConfig: AIConfig = {
 };
 
 let client = new UnifiedAIClient({ aiConfig: defaultAIConfig });
-
-/**
- * Keep the selected model in the offered list.
- *
- * A provider may stop advertising a model the user still has selected;
- * dropping it from the list would silently change their configuration.
- */
-function withSelectedModel(models: string[], selected?: string): string[] {
-  if (!selected) return models;
-  if (models.includes(selected)) return models;
-  return [selected, ...models];
-}
 
 export function Popup() {
   const dispatch = useDispatch<AppDispatch>();

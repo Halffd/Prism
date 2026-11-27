@@ -143,8 +143,8 @@ export function loadCoreNode(): WasmCore {
   // `require('./wasm-pkg-node/prism_wasm.js')` is statically resolvable,
   // so a browser bundler pulls the Node wasm build (megabytes of
   // generated glue) into the bundle even though the Node branch never
-  // runs there. The `/* @vite-ignore */` comment stops Vite from
-  // resolving the dynamic import, mirroring `loadCoreWeb` below.
+  // runs there. An inline `@vite-ignore` hint on the call below stops
+  // Vite from resolving the dynamic import, mirroring `loadCoreWeb`.
   const pkgPath = 'wasm-pkg-node/prism_wasm.js';
   const candidates = [
     './' + pkgPath,
@@ -848,6 +848,10 @@ export interface CoreLoreScan {
 export interface CorePersona {
   name: string;
   description?: string;
+  /** The character's personality, expanded as a macro. */
+  personality?: string;
+  /** The character's scenario, expanded as a macro. */
+  scenario?: string;
 }
 
 /** Macro values for expansion. */

@@ -10,6 +10,182 @@ import type {
 import { ImageGenerationService } from '@prism/image-gen';
 
 /**
+ * The image-generation model list.
+ *
+ * `huggingface.co` serves every text-to-image model it hosts through one
+ * public listing endpoint, with no key and no auth, so the panel can show
+ * the real catalogue instead of a hard-coded default. Model ids are the
+ * `model` field of each entry — the same value `ImageGenerationService`
+ * sends to `textToImage`, so what the user picks is what is called.
+ *
+ * The endpoint is paged and capped by `limit`; the first page is ordered by
+ * downloads, which puts the popular models first. A fetch that fails (no
+ * network, rate limited) leaves the caller to fall back to the cached list,
+ * so the panel keeps working offline.
+ */
+
+/** The models a fresh install starts from, before the first fetch. */
+const DEFAULT_IMAGE_MODELS: readonly string[] = [
+  'stabilityai/stable-diffusion-2-1',
+  'black-forest-labs/FLUX.1-schnell',
+  'black-forest-labs/FLUX.1-dev',
+  'stabilityai/stable-diffusion-xl-base-1.0',
+  'runwayml/stable-diffusion-v1-5',
+];
+
+/** The HF models endpoint that lists text-to-image models. */
+const HF_MODELS_ENDPOINT =
+  'https://huggingface.co/api/models?pipeline_tag=text-to-image';
+
+/** Fetch the text-to-image models Hugging Face currently serves. */
+export async function fetchImageGenModels(
+  limit = 100,
+): Promise<string[]> {
+  const response = await fetch(`${HF_MODELS_ENDPOINT}&limit=${limit}`, {
+    headers: { Accept: 'application/json' },
+  });
+  if (!response.ok) {
+    throw new Error(
+      `huggingface models list failed: HTTP ${response.status}`,
+    );
+  }
+  const body = (await response.json()) as Array<{ id?: string }>;
+  const models = body
+    .map((entry) => entry.id ?? '')
+    .filter((id) => id.length > 0);
+  if (models.length === 0) {
+    throw new Error('huggingface returned no text-to-image models');
+  }
+  return models;
+}
+
+/** The models to offer when nothing is fetched or cached. */
+export function defaultImageGenModels(): string[] {
+  return [...DEFAULT_IMAGE_MODELS];
+}
+
+/**
+ * Models the user typed in themselves, per capability.
+ *
+ * A Hugging Face Space the operator just published — or any id the
+ * listing endpoint does not carry yet — has to be reachable without
+ * waiting for the catalogue to catch up, so the panel keeps its own list
+ * rather than only what the fetch returns.
+ *
+ * Stored under `mediaCustomModels` as a capability-to-ids map. Entries the
+ * user removed are dropped from storage, not marked, so a stale id cannot
+ * outlive its deletion.
+ */
+const CUSTOM_MEDIA_MODELS_KEY = 'mediaCustomModels';
+
+/** Every capability, so the map can be iterated without a TDZ hazard. */
+const ALL_CAPABILITIES: readonly MediaCapability[] = [
+  'image-gen',
+  'inpaint',
+  'video-gen',
+  'model-gen',
+];
+
+/**
+ * Read the whole custom-model map, validated.
+ *
+ * Storage is untrusted input — a user can edit it, and an older build may
+ * have written a different shape — so the value is checked once here and
+ * every caller reads a typed result. A malformed entry is dropped rather
+ * than thrown, because a bad id must not take the panel down.
+ */
+async function readCustomMediaModelMap(): Promise<
+  Record<MediaCapability, string[]>
+> {
+  const stored = await chrome.storage.local.get(CUSTOM_MEDIA_MODELS_KEY);
+  const raw: unknown = stored?.[CUSTOM_MEDIA_MODELS_KEY];
+  const result = {} as Record<MediaCapability, string[]>;
+  for (const capability of ALL_CAPABILITIES) {
+    result[capability] = [];
+  }
+  if (!raw || typeof raw !== 'object') {
+    return result;
+  }
+  const map = raw as Record<string, unknown>;
+  for (const capability of ALL_CAPABILITIES) {
+    const ids = map[capability];
+    if (Array.isArray(ids)) {
+      result[capability] = ids.filter(
+        (id): id is string => typeof id === 'string',
+      );
+    }
+  }
+  return result;
+}
+
+/** Read the custom model ids for one capability. */
+export async function loadCustomMediaModels(
+  capability: MediaCapability,
+): Promise<string[]> {
+  const map = await readCustomMediaModelMap();
+  return map[capability];
+}
+
+/**
+ * Add a model id to a capability's custom list.
+ *
+ * An id already present is ignored, so re-adding cannot produce a
+ * duplicate `<option>`.
+ */
+export async function addCustomMediaModel(
+  capability: MediaCapability,
+  model: string,
+): Promise<void> {
+  const id = model.trim();
+  if (!id) {
+    return;
+  }
+  const map = await readCustomMediaModelMap();
+  if (map[capability].includes(id)) {
+    return;
+  }
+  await chrome.storage.local.set({
+    [CUSTOM_MEDIA_MODELS_KEY]: {
+      ...map,
+      [capability]: [...map[capability], id],
+    },
+  });
+}
+
+/** Remove a model id a user previously added. */
+export async function removeCustomMediaModel(
+  capability: MediaCapability,
+  model: string,
+): Promise<void> {
+  const map = await readCustomMediaModelMap();
+  await chrome.storage.local.set({
+    [CUSTOM_MEDIA_MODELS_KEY]: {
+      ...map,
+      [capability]: map[capability].filter((id) => id !== model),
+    },
+  });
+}
+
+/**
+ * Merge the custom ids into a fetched catalogue.
+ *
+ * Custom ids come first: a model the user added is one they intend to use,
+ * and burying it under 100 fetched entries defeats the point.
+ */
+export function mergeMediaModels(
+  fetched: readonly string[],
+  custom: readonly string[],
+): string[] {
+  const merged = [...custom];
+  for (const id of fetched) {
+    if (!merged.includes(id)) {
+      merged.push(id);
+    }
+  }
+  return merged;
+}
+
+/**
  * Media capabilities in the extension.
  *
  * The extension talks to four different media backends:
@@ -184,8 +360,13 @@ export async function generateImage(
   if (!apiKey) {
     throw new MediaCapabilityError('An API key is required for image generation.');
   }
+  // The chosen model is the one sent. `settings.model` is required by the
+  // settings shape and the panel's loader fills it from the catalogue, so
+  // an empty value here means a caller built settings by hand rather than
+  // the user not picking — the default is that safety net, not a
+  // substitute for the list the panel shows.
   const service = new ImageGenerationService({
-    model: settings.model || 'stabilityai/stable-diffusion-2-1',
+    model: settings.model || defaultImageGenModels()[0],
     apiKey,
   });
   const result = await service.generateImage(trimmed);

@@ -889,6 +889,25 @@ function injectFloatingButton() {
     return;
   }
 
+  // Not every URL is a page a reading assistant helps on, and a stray
+  // diamond on browser-internal pages and raw file viewers is noise the
+  // user has to dismiss. `about:` and `chrome:` have no readable content
+  // to attach to, and chrome-extension:// pages belong to other
+  // extensions — including Prism's own chat page, where the button would
+  // sit on top of the panel it opens.
+  const href = window.location.href;
+  if (
+    href.startsWith('about:') ||
+    href.startsWith('chrome:') ||
+    href.startsWith('chrome-extension:') ||
+    href.startsWith('edge:') ||
+    href.startsWith('moz-extension:') ||
+    href.startsWith('file:') ||
+    href.startsWith('view-source:')
+  ) {
+    return;
+  }
+
   const button = createFloatingButton(
     'prism-floating-button',
     '💎',
@@ -1949,6 +1968,17 @@ async function loadDisplaySettings() {
     const result = await chrome.storage.local.get(['displaySettings']);
     if (result.displaySettings) {
       updateDisplaySettings(result.displaySettings);
+      // In `iframe` mode the panel is the whole surface, not a popup the
+      // user opens from the toolbar: inject it with the page rather than
+      // waiting for a click. `enablePopupIframe` is the opt-out, and it
+      // defaults to absent (i.e. on) for settings written before it
+      // existed, so upgrading does not silently hide the panel.
+      if (
+        result.displaySettings.popupDisplayMode === 'iframe' &&
+        result.displaySettings.enablePopupIframe !== false
+      ) {
+        injectChatPopup();
+      }
     }
   } catch (error) {
     console.error('Error loading display settings:', error);

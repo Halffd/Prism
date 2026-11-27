@@ -1,14 +1,20 @@
 import type { AIConfig } from '@prism/shared-types';
 import {
+  addCustomMediaModel,
   buildInpaintRequest,
   buildModelRequest,
   buildVideoRequest,
   capabilityForProvider,
+  defaultImageGenModels,
   defaultMediaSettings,
+  fetchImageGenModels,
   generateModel,
   generateVideo,
   inpaint,
+  loadCustomMediaModels,
   mediaApiKey,
+  mergeMediaModels,
+  removeCustomMediaModel,
   MEDIA_CAPABILITY_PROVIDERS,
   normalizeMediaSettings,
   providersForCapability,
@@ -240,5 +246,128 @@ describe('Media capabilities', () => {
       negativePrompt: '  blurry  ',
     });
     expect(request.negativePrompt).toBe('blurry');
+  });
+});
+
+/**
+ * The image-generation model list.
+ *
+ * The panel must show models the user can actually pick, and let them add
+ * one the public catalogue does not carry yet. These tests mock
+ * `chrome.storage` (the unit-under-test never touches a real profile) and
+ * `fetch`, so they assert on the merging and the request rather than on
+ * the network.
+ */
+describe('Media model lists', () => {
+  /** Swaps `chrome.storage.local` for an in-memory stand-in. */
+  function stubStorage() {
+    const data: Record<string, unknown> = {};
+    // A named holder rather than an inline cast: the assignment goes
+    // through a declared shape once, instead of asserting a shape at each
+    // member access.
+    const host = globalThis as { chrome?: unknown };
+    host.chrome = {
+      storage: {
+        local: {
+          get: (key: string) => Promise.resolve({ [key]: data[key] }),
+          set: (patch: Record<string, unknown>) => {
+            Object.assign(data, patch);
+            return Promise.resolve();
+          },
+        },
+      },
+    };
+    return data;
+  }
+
+  beforeEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('merges custom ids ahead of the fetched catalogue', () => {
+    const merged = mergeMediaModels(
+      ['catalog/b', 'catalog/c'],
+      ['mine/space', 'catalog/b'],
+    );
+    // Custom first (they are what the user intends to use), no duplicates.
+    expect(merged).toEqual(['mine/space', 'catalog/b', 'catalog/c']);
+  });
+
+  it('adds a custom model once and reads it back', async () => {
+    stubStorage();
+    await addCustomMediaModel('image-gen', 'my-org/my-space');
+    await addCustomMediaModel('image-gen', 'my-org/my-space');
+
+    expect(await loadCustomMediaModels('image-gen')).toEqual([
+      'my-org/my-space',
+    ]);
+  });
+
+  it('ignores an empty custom model id', async () => {
+    stubStorage();
+    await addCustomMediaModel('image-gen', '   ');
+    expect(await loadCustomMediaModels('image-gen')).toEqual([]);
+  });
+
+  it('removes a custom model and keeps the rest', async () => {
+    stubStorage();
+    await addCustomMediaModel('image-gen', 'a/one');
+    await addCustomMediaModel('image-gen', 'a/two');
+    await removeCustomMediaModel('image-gen', 'a/one');
+
+    expect(await loadCustomMediaModels('image-gen')).toEqual(['a/two']);
+  });
+
+  it('keeps custom models per capability', async () => {
+    stubStorage();
+    await addCustomMediaModel('image-gen', 'img/one');
+    await addCustomMediaModel('video-gen', 'vid/one');
+
+    expect(await loadCustomMediaModels('image-gen')).toEqual(['img/one']);
+    expect(await loadCustomMediaModels('video-gen')).toEqual(['vid/one']);
+  });
+
+  it('fetches the text-to-image models Hugging Face serves', async () => {
+    stubStorage();
+    // jsdom provides no fetch, so it is installed for the duration. The
+    // module reads the global at call time, so the stub is observed.
+    const recorded: string[] = [];
+    // A named holder keeps the shape assertion in one place.
+    const host = globalThis as { fetch?: unknown };
+    host.fetch = (input: unknown) => {
+      recorded.push(String(input));
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => [
+          { id: 'owner/a' },
+          { id: 'owner/b' },
+          { id: '' }, // entries without a usable id are dropped
+        ],
+      });
+    };
+
+    const models = await fetchImageGenModels(50);
+    expect(models).toEqual(['owner/a', 'owner/b']);
+    // The pipeline tag is what makes this a text-to-image list.
+    expect(recorded[0]).toContain('pipeline_tag=text-to-image');
+    // The limit is forwarded so the caller can page.
+    expect(recorded[0]).toContain('limit=50');
+  });
+
+  it('fails loudly when the models endpoint errors', async () => {
+    stubStorage();
+    const host = globalThis as { fetch?: unknown };
+    host.fetch = () =>
+      Promise.resolve({ ok: false, status: 503, json: async () => ({}) });
+
+    await expect(fetchImageGenModels()).rejects.toThrow(/HTTP 503/);
+  });
+
+  it('offers a starter list before anything is fetched', () => {
+    const defaults = defaultImageGenModels();
+    // The model the request path still defaults to must be offered.
+    expect(defaults).toContain('stabilityai/stable-diffusion-2-1');
+    expect(defaults.length).toBeGreaterThan(0);
   });
 });

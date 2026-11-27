@@ -15,7 +15,11 @@ const snippet = (overrides: Partial<Snippet> = {}): Snippet => ({
 const hotkey = (overrides: Partial<HotkeyBinding> = {}): HotkeyBinding => ({
   id: 'hotkey-1',
   name: 'Send selected text',
-  combination: 'Ctrl+Shift+T',
+  // A combination the browser does not reserve: Ctrl+Shift+T belongs to
+  // "reopen last closed tab", so a binding on it is unreachable in a real
+  // browser and these tests would be asserting on behaviour users cannot
+  // observe.
+  combination: 'Ctrl+Shift+M',
   kind: 'toggle',
   mode: 'textSelection',
   enabled: true,
@@ -148,7 +152,7 @@ describe('Page hotkey engine', () => {
     });
     engine.start();
 
-    press('t', { ctrlKey: true, shiftKey: true });
+    press('m', { ctrlKey: true, shiftKey: true });
     await settle();
 
     expect(toggles).toEqual([{ mode: 'textSelection', enabled: true }]);
@@ -166,10 +170,35 @@ describe('Page hotkey engine', () => {
     });
     engine.start();
 
-    press('t', { ctrlKey: true, shiftKey: true }, document.body);
+    press('m', { ctrlKey: true, shiftKey: true }, document.body);
     await settle();
 
     expect(toggles).toEqual([{ mode: 'textSelection', enabled: false }]);
+
+    engine.stop();
+  });
+
+  test('never fires a hotkey bound to a combination the browser owns', async () => {
+    const toggles: { mode: string; enabled: boolean }[] = [];
+    const engine = createHotkeyEngine({
+      getSnippets: () => [],
+      getHotkeys: () => [
+        hotkey({
+          name: 'Reopen last closed tab',
+          combination: 'Ctrl+Shift+T',
+        }),
+      ],
+      getModeState: () => false,
+      onToggleMode: (mode, enabled) => toggles.push({ mode, enabled }),
+    });
+    engine.start();
+
+    press('t', { ctrlKey: true, shiftKey: true });
+    await settle();
+
+    // The browser takes this key, so the extension must not claim it: a
+    // binding here would suppress the default without ever firing.
+    expect(toggles).toEqual([]);
 
     engine.stop();
   });

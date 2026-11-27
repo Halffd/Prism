@@ -80,6 +80,23 @@ export function getFallbackModels(provider: string): string[] {
   return [];
 }
 
+/**
+ * Keep the selected model in the offered list.
+ *
+ * A provider may stop advertising a model the user still has selected;
+ * dropping it from the list would silently change their configuration.
+ * Shared by the popup and the chat page so both agree on how to show a
+ * model the provider no longer lists.
+ */
+export function withSelectedModel(
+  models: string[],
+  selected?: string,
+): string[] {
+  if (!selected) return models;
+  if (models.includes(selected)) return models;
+  return [selected, ...models];
+}
+
 /** Read the whole cache. Returns an empty cache when storage fails. */
 export async function readModelCache(): Promise<ModelCache> {
   try {

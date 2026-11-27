@@ -411,11 +411,84 @@ export class UnifiedAIClient {
     const def = findProvider(core, provider);
     if (!def) return [];
     const apiKey = (this.aiConfig?.apiKey ?? '').trim();
-    const resp = await fetch(`${def.base_url}/models`, {
-      headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
-    });
-    if (!resp.ok) return [];
-    return parseModels(core, await resp.text());
+    // A models list is only a convenience: the request path needs one
+    // model id, which the user can type or the setting already carries.
+    // A fetch that fails — no key, provider down, no network — therefore
+    // falls back to the provider's known list instead of returning an
+    // empty one, because an empty list leaves the selector with nothing
+    // in it rather than leaving the request unusable.
+    try {
+      const resp = await fetch(`${def.base_url}/models`, {
+        headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
+      });
+      if (!resp.ok) {
+        return this.fallbackModels(provider);
+      }
+      const parsed = parseModels(core, await resp.text());
+      return parsed.length > 0 ? parsed : this.fallbackModels(provider);
+    } catch {
+      return this.fallbackModels(provider);
+    }
+  }
+
+  /**
+   * The models a provider is known to serve, used when its listing
+   * endpoint cannot be reached.
+   *
+   * The list is deliberately small — it exists so the picker has
+   * something in it offline, not to be a catalogue. `prism-api` is the
+   * aggregate case: it fronts several providers, so its models are the
+   * union of the hosts it can route to.
+   */
+  private fallbackModels(provider: string): string[] {
+    switch (provider) {
+      case 'openai':
+        return ['gpt-3.5-turbo', 'gpt-4', 'gpt-4o', 'gpt-4-turbo'];
+      case 'gemini':
+        return ['gemini-pro', 'gemini-1.5-pro', 'gemini-1.5-flash'];
+      case 'qwen':
+        return ['qwen-max', 'qwen-plus', 'qwen-turbo'];
+      case 'prism-api':
+        return [
+          'gpt-3.5-turbo',
+          'gpt-4',
+          'gpt-4o',
+          'gemini-pro',
+          'gemini-1.5-pro',
+          'qwen-max',
+          'qwen-plus',
+        ];
+      case 'claude':
+        return ['claude-opus-4-8', 'claude-sonnet-4-6', 'claude-haiku-4-5'];
+      case 'deepseek':
+        return ['deepseek-chat', 'deepseek-reasoner'];
+      case 'grok':
+        return ['grok-4', 'grok-3'];
+      case 'openrouter':
+        return ['openai/gpt-4o', 'anthropic/claude-opus-4-8'];
+      case 'mistral':
+        return ['mistral-large-latest', 'mistral-small-latest'];
+      case 'groq':
+        return ['llama-3.3-70b-versatile', 'mixtral-8x7b-32768'];
+      case 'cerebras':
+        return ['llama-3.3-70b'];
+      case 'together':
+        return ['meta-llama/Llama-3.3-70B-Instruct-Turbo'];
+      case 'fireworks':
+        return ['accounts/fireworks/models/llama-v3p3-70b-instruct'];
+      case 'perplexity':
+        return ['llama-3.1-sonar-large-128k-online'];
+      case 'ollama':
+      case 'llamacpp':
+      case 'koboldcpp':
+      case 'sglang':
+      case 'transformers':
+        // Local servers serve whatever the operator loaded, which no
+        // static list can know.
+        return [];
+      default:
+        return [];
+    }
   }
 
   private prepareConfigForService(config: AIConfig): AIConfig {

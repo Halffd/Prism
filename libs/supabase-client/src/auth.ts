@@ -1,8 +1,21 @@
 import { AuthChangeEvent, Session, User } from '@supabase/supabase-js';
 import { supabaseClient } from './config';
+import { isLockTimeoutError } from './lock';
 
 // Add type declaration for window in Node.js environment
 declare const window: any;
+
+/**
+ * Supabase auth throws `AbortError`/`NavigatorLockAcquireTimeoutError` when
+ * another extension page holds the auth lock for too long. Callers render
+ * before auth settles, so those rejections must not escape as unhandled
+ * promise errors.
+ */
+export function isAuthAbortError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const candidate = error as { name?: unknown };
+  return candidate.name === 'AbortError' || isLockTimeoutError(error);
+}
 
 export interface AuthUser {
   id: string;
@@ -217,17 +230,43 @@ class SupabaseAuthService {
 
   // Get current session
   async getCurrentSession(): Promise<Session | null> {
-    const { data: { session } } = await supabaseClient.auth.getSession();
-    return session;
+    try {
+      const { data, error } = await supabaseClient.auth.getSession();
+      if (error) {
+        if (!isAuthAbortError(error)) {
+          console.warn('Failed to read the current session:', error.message);
+        }
+        return null;
+      }
+      return data.session;
+    } catch (error) {
+      if (!isAuthAbortError(error)) {
+        console.warn('Failed to read the current session:', error);
+      }
+      return null;
+    }
   }
 
   // Get current user
   async getCurrentUser(): Promise<AuthUser | null> {
-    const { data: { user } } = await supabaseClient.auth.getUser();
-    if (user) {
-      return this.mapUser(user);
+    try {
+      const { data, error } = await supabaseClient.auth.getUser();
+      if (error) {
+        if (!isAuthAbortError(error)) {
+          console.warn('Failed to read the current user:', error.message);
+        }
+        return null;
+      }
+      if (data.user) {
+        return this.mapUser(data.user);
+      }
+      return null;
+    } catch (error) {
+      if (!isAuthAbortError(error)) {
+        console.warn('Failed to read the current user:', error);
+      }
+      return null;
     }
-    return null;
   }
 
   // Subscribe to auth state changes
@@ -286,7 +325,7 @@ class SupabaseAuthService {
   }
 
   // Map Supabase user to AuthUser interface
-  private mapUser(user: User): AuthUser {
+  mapUser(user: User): AuthUser {
     return {
       id: user.id,
       email: user.email || null,
