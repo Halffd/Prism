@@ -1420,6 +1420,39 @@ export class UnifiedAIClient {
     }
   }
 
+  /**
+   * Transcribe an audio file on disk through the STT capability.
+   *
+   * This is the batch path: a file path in, text out. No microphone and
+   * no recording are involved, so a host that can read files can offer
+   * it wherever the STT provider accepts a file.
+   */
+  async transcribeAudioFile(
+    filePath: string,
+    language?: string,
+  ): Promise<ApiResponse<{ text: string }>> {
+    if (!this.sttService) {
+      return {
+        success: false,
+        error:
+          'STT service not initialized — use setCapabilityProvider("stt", provider)',
+      };
+    }
+    try {
+      const result = await this.sttService.transcribe({
+        audio: new Blob(),
+        filePath,
+        ...(language ? { language } : {}),
+      });
+      return this.capabilityResultToApiResponse(result);
+    } catch (error: unknown) {
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Transcription failed',
+      };
+    }
+  }
+
   /** Text-to-speech via the dedicated TTS capability service. */
   async textToSpeech(
     text: string,

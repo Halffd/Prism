@@ -71,7 +71,27 @@ export const BUILTIN_TOOLS: AgentTool[] = [
     description: 'Read a file from disk (denied in browser hosts).',
     parameters: { path: 'string' },
   },
+  {
+    name: 'transcribe_audio_file',
+    description:
+      'Transcribe an audio file from disk (batch/offline transcription; no microphone). Input: a file path, optional language.',
+    parameters: { path: 'string', language: 'optional string' },
+  },
 ];
+
+/**
+ * A transcription backend for {@link BuiltinToolExecutor}'s
+ * `transcribe_audio_file` — a file path in, text out.
+ *
+ * This is deliberately narrow: it names a file, so a host that can read
+ * files implements it and a host that cannot (a browser page) leaves it
+ * unset. Reading an audio file is file access; nothing here asks for an
+ * audio device, and a permission policy that gates microphones must not
+ * gate this tool.
+ */
+export interface AudioFileTranscriber {
+  transcribeFile(path: string, language?: string): Promise<string>;
+}
 
 export interface ToolExecutor {
   execute(toolName: string, input: string): Promise<string>;
@@ -79,12 +99,18 @@ export interface ToolExecutor {
 
 export class BuiltinToolExecutor implements ToolExecutor {
   private webSearchService?: import('@prism/web-search').WebSearchService;
+  private transcriber?: AudioFileTranscriber;
 
   /** Inject a real search backend (Brave, Tavily, DuckDuckGo…). Falls back to DuckDuckGo which needs no API key. */
   setWebSearchService(
     service: import('@prism/web-search').WebSearchService,
   ): void {
     this.webSearchService = service;
+  }
+
+  /** Inject the file-transcription backend `transcribe_audio_file` runs. */
+  setAudioFileTranscriber(transcriber: AudioFileTranscriber): void {
+    this.transcriber = transcriber;
   }
 
   async execute(toolName: string, input: string): Promise<string> {
@@ -99,8 +125,34 @@ export class BuiltinToolExecutor implements ToolExecutor {
         return this.codeEval(input);
       case 'read_file':
         return this.readFile(input);
+      case 'transcribe_audio_file':
+        return this.transcribeAudioFile(input);
       default:
         return `Tool "${toolName}" is not a recognized built-in tool. Input: "${input}"`;
+    }
+  }
+
+  /**
+   * Transcribe an audio file: a path (and an optional language) in,
+   * text out.
+   *
+   * The input is the plain string the gate repaired, or a JSON object
+   * when the model was thorough. Without an injected backend the host
+   * cannot read the file, which is the same posture `read_file` takes.
+   */
+  private async transcribeAudioFile(input: string): Promise<string> {
+    const { path, language } = parseAudioInput(input);
+    if (!path) {
+      return '[transcribe_audio_file] Error: no file path given.';
+    }
+    if (!this.transcriber) {
+      return `[transcribe_audio_file] Denied: this host cannot read files, so it cannot transcribe "${path}". Attach the audio to the conversation instead.`;
+    }
+    try {
+      const text = await this.transcriber.transcribeFile(path, language);
+      return text.trim() ? text : '[transcribe_audio_file] The transcript was empty.';
+    } catch (err) {
+      return `[transcribe_audio_file] Error: ${err instanceof Error ? err.message : String(err)}`;
     }
   }
 
@@ -183,6 +235,30 @@ export class BuiltinToolExecutor implements ToolExecutor {
     }
     return `[code_eval] Error: could not evaluate expression`;
   }
+}
+
+/** Split a tool input into the audio path and an optional language.
+ *
+ *  The gate hands the tool a plain string. A model that emitted
+ *  `{"path":"...","language":"en"}` is honoured too, so a thorough
+ *  argument is not silently truncated to a path that cannot parse.
+ */
+function parseAudioInput(input: string): { path: string; language?: string } {
+  const trimmed = input.trim();
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      const path = typeof parsed.path === 'string' ? parsed.path.trim() : '';
+      const language =
+        typeof parsed.language === 'string' ? parsed.language.trim() : undefined;
+      return { path, language };
+    } catch {
+      // Fall through: the braces were part of the path.
+    }
+  }
+  // "<path>" or "<path> <language>".
+  const [path, language] = trimmed.split(/\s+/);
+  return { path: path ?? '', language: language?.trim() || undefined };
 }
 
 export class CustomToolExecutor implements ToolExecutor {

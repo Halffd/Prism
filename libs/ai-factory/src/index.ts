@@ -27,6 +27,7 @@ import {
   GroqSTTService,
   DeepSeekSTTService,
   FireworksSTTService,
+  LocalWhisperSTTService,
 } from '@prism/stt';
 import {
   OpenAITTSService,
@@ -176,6 +177,9 @@ const sttFactories: Record<string, ServiceFactory<STTService>> = {
   groq: { create: (c) => new GroqSTTService(c) },
   deepseek: { create: (c) => new DeepSeekSTTService(c) },
   fireworks: { create: (c) => new FireworksSTTService(c) },
+  // A local Whisper CLI: file in, transcript out, no key and no
+  // microphone. The executable and model come from the host's config.
+  'whisper-cli': { create: (c) => new LocalWhisperSTTService(c) },
 };
 
 const ttsFactories: Record<string, ServiceFactory<TTSService>> = {

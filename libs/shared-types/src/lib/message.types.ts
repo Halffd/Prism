@@ -397,6 +397,17 @@ export interface STTRequest {
   audio: Blob;
   language?: string;
   mimeType?: string;
+  /**
+   * Path of an audio file on disk, for batch (offline) transcription.
+   *
+   * This is the shape an agent uses: a file it can name, not a live
+   * microphone stream. Reading a file is file access, not audio-input
+   * access, so a tool gate that blocks microphones must not block this.
+   * When set, the backend transcribes the file directly and `audio` is
+   * unused; a host with no filesystem (a browser page) leaves it unset
+   * and sends bytes instead.
+   */
+  filePath?: string;
 }
 
 export interface STTResult {
@@ -539,7 +550,12 @@ export interface AgentTool {
 }
 
 export type BuiltinToolName =
-  'web_search' | 'calculator' | 'fetch_url' | 'code_eval' | 'read_file';
+  | 'web_search'
+  | 'calculator'
+  | 'fetch_url'
+  | 'code_eval'
+  | 'read_file'
+  | 'transcribe_audio_file';
 
 export interface AgentToolDef {
   name: BuiltinToolName | string;

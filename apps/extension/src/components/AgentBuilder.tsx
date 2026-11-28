@@ -31,6 +31,11 @@ const BUILTIN_TOOLS: { name: BuiltinToolName; description: string }[] = [
   { name: 'fetch_url', description: 'Fetch content from a URL' },
   { name: 'code_eval', description: 'Evaluate a code expression' },
   { name: 'read_file', description: 'Read a file from the filesystem' },
+  {
+    name: 'transcribe_audio_file',
+    description:
+      'Transcribe an audio file from disk (batch transcription, no microphone)',
+  },
 ];
 
 const STRATEGIES: AgentStrategy[] = ['react', 'plan-and-execute', 'reflexion'];

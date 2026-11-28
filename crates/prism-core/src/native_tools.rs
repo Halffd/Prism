@@ -158,6 +158,115 @@ impl Tool for EditFileTool {
     }
 }
 
+/// transcribe_audio_file: transcribe an audio file with a local Whisper
+/// CLI.
+///
+/// This is batch/file transcription: a path in, text out. Nothing here
+/// opens an audio device — the only access it takes is the file read,
+/// the same access `read_file` already has, so a permission policy that
+/// gates microphones has nothing to gate here. The CLI and its model are
+/// host configuration, not request fields: an agent names the file, the
+/// host decides which Whisper runs.
+pub struct TranscribeAudioTool {
+    pub root: PathBuf,
+    /// Executable to run. Default: `whisper-cli` (whisper.cpp).
+    pub command: String,
+    /// Weights file for `-m`. Host configuration.
+    pub model: String,
+}
+
+impl TranscribeAudioTool {
+    /// Build the CLI argv for `audio`, writing JSON beside `prefix`.
+    fn argv(&self, audio: &Path, prefix: &str, language: Option<&str>) -> Vec<String> {
+        let mut args = vec![
+            "-m".to_string(),
+            self.model.clone(),
+            "-f".to_string(),
+            audio.display().to_string(),
+            "-oj".to_string(),
+            "-of".to_string(),
+            prefix.to_string(),
+        ];
+        if let Some(language) = language {
+            args.push("-l".to_string());
+            args.push(language.to_string());
+        }
+        args
+    }
+
+    /// Read the transcript out of whisper.cpp's JSON report.
+    fn parse(json: &str) -> Result<String, String> {
+        let value: serde_json::Value =
+            serde_json::from_str(json).map_err(|e| format!("invalid JSON: {e}"))?;
+        let rows = value
+            .get("transcription")
+            .and_then(|t| t.as_array())
+            .ok_or_else(|| "no transcription array in whisper output".to_string())?;
+        let text = rows
+            .iter()
+            .filter_map(|row| row.get("text").and_then(|t| t.as_str()))
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if text.is_empty() {
+            return Err("whisper produced an empty transcript".to_string());
+        }
+        Ok(text)
+    }
+}
+
+impl Tool for TranscribeAudioTool {
+    fn name(&self) -> &str {
+        "transcribe_audio_file"
+    }
+    fn description(&self) -> &str {
+        "Transcribe an audio file from disk (batch/offline transcription; no microphone). Input: \"<path>\n---\n<language?>\"."
+    }
+    fn execute(&self, input: &str) -> String {
+        let (path, language) = match input.split_once("\n---\n") {
+            Some((path, language)) => (path, Some(language.trim())),
+            None => (input, None),
+        };
+        let audio = match safe_join(&self.root, path.trim()) {
+            Ok(p) => p,
+            Err(e) => return format!("[transcribe_audio_file] Error: {e}"),
+        };
+        if !audio.is_file() {
+            return format!(
+                "[transcribe_audio_file] Error: {} is not a file",
+                audio.display()
+            );
+        }
+        let prefix = audio.with_extension("prism-transcript");
+        let args = self.argv(&audio, &prefix.display().to_string(), language);
+        let output = std::process::Command::new(&self.command)
+            .args(&args)
+            .output();
+        let output = match output {
+            Ok(output) => output,
+            Err(e) => {
+                return format!(
+                    "[transcribe_audio_file] Error: cannot run \"{}\" ({e}). Install whisper.cpp or set the CLI path.",
+                    self.command
+                )
+            }
+        };
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return format!(
+                "[transcribe_audio_file] Error: whisper exited {}: {}",
+                output.status,
+                stderr.trim()
+            );
+        }
+        match Self::parse(&String::from_utf8_lossy(&output.stdout)) {
+            Ok(text) => text,
+            Err(e) => format!("[transcribe_audio_file] Error: {e}"),
+        }
+    }
+}
+
 /// list_dir: entries of a workspace directory.
 pub struct ListDirTool {
     pub root: PathBuf,
@@ -215,16 +324,44 @@ pub fn register_all(registry: &crate::agent::ToolRegistry, root: &Path) {
     registry.register(Arc::new(ListDirTool {
         root: root.to_path_buf(),
     }));
+    // Transcription reads one file and runs a local CLI: the same read
+    // posture as read_file/list_dir, and explicitly not microphone
+    // access — the CLI opens no audio device.
+    registry.register(Arc::new(TranscribeAudioTool {
+        root: root.to_path_buf(),
+        command: default_whisper_command(),
+        model: default_whisper_model(),
+    }));
     // Mutating tools default to Ask — the surface's interactive gate
     // approves them; headless runs deny unless the surface flips this.
     registry.set_permission("write_file", crate::agent::Permission::Ask);
     registry.set_permission("edit_file", crate::agent::Permission::Ask);
 }
 
+/// The Whisper CLI to run, from `PRISM_WHISPER_CMD` or the whisper.cpp
+/// default. Host configuration: never a request field.
+pub fn default_whisper_command() -> String {
+    std::env::var("PRISM_WHISPER_CMD").unwrap_or_else(|_| "whisper-cli".to_string())
+}
+
+/// The model to pass to `-m`, from `PRISM_WHISPER_MODEL` or a ggml
+/// base file in the working directory.
+pub fn default_whisper_model() -> String {
+    std::env::var("PRISM_WHISPER_MODEL").unwrap_or_else(|_| "ggml-base.bin".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::agent::{Permission, ToolRegistry};
+
+    #[cfg(unix)]
+    fn set_executable(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(path, perms).unwrap();
+    }
 
     fn tmp_root(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -312,6 +449,124 @@ mod tests {
         let out = l.execute(".");
         assert!(out.contains("z.txt"), "{out}");
         assert!(out.contains("sub/"), "{out}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transcribe_runs_the_cli_and_reads_its_json() {
+        let root = tmp_root("transcribe");
+        std::fs::write(root.join("clip.wav"), b"RIFFfake").unwrap();
+        // A stub standing in for the CLI: it ignores its argv and writes
+        // the JSON whisper.cpp writes, so no whisper binary is needed.
+        let stub = root.join("stub-whisper.sh");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\nprintf '%s' '{\"transcription\":[{\"offsets\":{\"from\":0,\"to\":1000},\"text\":\" hello \"},{\"offsets\":{\"from\":1000,\"to\":2000},\"text\":\" world\"}]}'\n",
+        )
+        .unwrap();
+        set_executable(&stub);
+
+        let tool = TranscribeAudioTool {
+            root: root.clone(),
+            command: stub.display().to_string(),
+            model: "ggml-base.bin".to_string(),
+        };
+        let text = tool.execute("clip.wav");
+        assert_eq!(text, "hello world");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transcribe_builds_the_argv_and_carries_the_language() {
+        let root = tmp_root("transcribe-argv");
+        std::fs::write(root.join("clip.wav"), b"RIFFfake").unwrap();
+        // Echo the argv back inside the transcript, so the assertion sees
+        // exactly what was passed to the CLI.
+        let stub = root.join("stub-whisper.sh");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\nprintf '{\"transcription\":[{\"text\":\" %s \"}]}' \"$*\"\n",
+        )
+        .unwrap();
+        set_executable(&stub);
+
+        let tool = TranscribeAudioTool {
+            root: root.clone(),
+            command: stub.display().to_string(),
+            model: "ggml-small.bin".to_string(),
+        };
+        let text = tool.execute("clip.wav\n---\nde");
+        assert!(text.contains("ggml-small.bin"), "{text}");
+        assert!(text.contains("clip.wav"), "{text}");
+        assert!(text.contains("-oj"), "{text}");
+        assert!(text.contains("-l de"), "{text}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn transcribe_refuses_a_path_outside_the_workspace() {
+        let root = tmp_root("transcribe-escape");
+        let tool = TranscribeAudioTool {
+            root: root.clone(),
+            command: "whisper-cli".to_string(),
+            model: "ggml-base.bin".to_string(),
+        };
+        let out = tool.execute("../../etc/hostname");
+        assert!(out.contains("outside the workspace root"), "{out}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn transcribe_reports_a_missing_executable() {
+        let root = tmp_root("transcribe-missing");
+        std::fs::write(root.join("clip.wav"), b"RIFFfake").unwrap();
+        let tool = TranscribeAudioTool {
+            root: root.clone(),
+            command: "prism-no-such-whisper-cli".to_string(),
+            model: "ggml-base.bin".to_string(),
+        };
+        let out = tool.execute("clip.wav");
+        assert!(out.contains("prism-no-such-whisper-cli"), "{out}");
+        assert!(out.contains("whisper.cpp"), "{out}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn transcribe_reports_a_failing_run() {
+        let root = tmp_root("transcribe-fail");
+        std::fs::write(root.join("clip.wav"), b"RIFFfake").unwrap();
+        #[cfg(unix)]
+        let stub = {
+            let stub = root.join("stub-whisper.sh");
+            std::fs::write(&stub, "#!/bin/sh\necho 'model file not found' >&2\nexit 1\n").unwrap();
+            set_executable(&stub);
+            stub.display().to_string()
+        };
+        #[cfg(not(unix))]
+        let stub = "prism-no-such-whisper-cli".to_string();
+        let tool = TranscribeAudioTool {
+            root: root.clone(),
+            command: stub,
+            model: "ggml-base.bin".to_string(),
+        };
+        let out = tool.execute("clip.wav");
+        assert!(out.contains("whisper exited"), "{out}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn register_all_advertises_transcribe_audio_file() {
+        let root = tmp_root("reg-transcribe");
+        let reg = ToolRegistry::new();
+        register_all(&reg, &root);
+        assert!(reg.tool_names().contains(&"transcribe_audio_file".to_string()));
+        // File read posture, like read_file — not a mutating tool.
+        assert_eq!(
+            reg.permission("transcribe_audio_file"),
+            Permission::Allow
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 
