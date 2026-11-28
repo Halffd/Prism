@@ -121,7 +121,7 @@ export default defineConfig({
         const staging = resolve(__dirname, '../../dist/.wasm-pkg-stage');
         rmSync(staging, { recursive: true, force: true });
         cpSync(
-          resolve(__dirname, '../../libs/ai-core/src/wasm-pkg-web'),
+          resolve(__dirname, '../../apps/web/public/wasm-pkg-web'),
           staging,
           { recursive: true },
         );
@@ -209,6 +209,7 @@ export default defineConfig({
     rollupOptions: {
       input: {
         popup: resolve(__dirname, 'index.html'),
+        sidebar: resolve(__dirname, 'sidebar.html'),
         settings: resolve(__dirname, 'settings.html'),
         chat: resolve(__dirname, 'chat.html'),
         background: resolve(__dirname, 'src/background/background.ts'),

@@ -32,7 +32,10 @@ import {
 describe('Media capabilities', () => {
   /** A client that records what it was asked to do. */
   function recordingClient(
-    response: unknown = { success: true, data: { imageUrl: 'https://img.test/a.png' } },
+    response: unknown = {
+      success: true,
+      data: { imageUrl: 'https://img.test/a.png' },
+    },
   ) {
     const calls = {
       setCapabilityProvider: [] as Array<{
@@ -111,7 +114,9 @@ describe('Media capabilities', () => {
     const settings = normalizeMediaSettings({
       inpaint: { provider: 'runway', apiKey: 'k', model: 'm' },
     });
-    expect(settings.inpaint.provider).toBe(defaultMediaSettings().inpaint.provider);
+    expect(settings.inpaint.provider).toBe(
+      defaultMediaSettings().inpaint.provider,
+    );
   });
 
   it('prefers a key stored for the media provider itself', () => {
@@ -190,11 +195,15 @@ describe('Media capabilities', () => {
       },
     });
 
-    await generateVideo(client, { ...stability, provider: 'runway' }, {
-      prompt: 'a wave',
-      duration: 5,
-      aspectRatio: '16:9',
-    });
+    await generateVideo(
+      client,
+      { ...stability, provider: 'runway' },
+      {
+        prompt: 'a wave',
+        duration: 5,
+        aspectRatio: '16:9',
+      },
+    );
 
     expect(calls.setCapabilityProvider[0].capability).toBe('video-gen');
     expect(calls.setCapabilityProvider[0].provider).toBe('runway');
@@ -215,14 +224,21 @@ describe('Media capabilities', () => {
       },
     });
 
-    await generateModel(client, { ...stability, provider: 'meshy' }, {
-      prompt: 'a chair',
-      format: 'glb',
-    });
+    await generateModel(
+      client,
+      { ...stability, provider: 'meshy' },
+      {
+        prompt: 'a chair',
+        format: 'glb',
+      },
+    );
 
     expect(calls.setCapabilityProvider[0].capability).toBe('model-gen');
     expect(calls.setCapabilityProvider[0].provider).toBe('meshy');
-    expect(calls.modelGen[0]).toMatchObject({ prompt: 'a chair', format: 'glb' });
+    expect(calls.modelGen[0]).toMatchObject({
+      prompt: 'a chair',
+      format: 'glb',
+    });
   });
 
   it('leaves optional fields out of a video request when unset', () => {
@@ -340,15 +356,19 @@ describe('Media model lists', () => {
         ok: true,
         status: 200,
         json: async () => [
-          { id: 'owner/a' },
-          { id: 'owner/b' },
+          { id: 'stabilityai/stable-diffusion-3.5-large-turbo' },
+          { id: 'owner/unsupported-no-provider' },
+          { id: 'stabilityai/stable-diffusion-xl-base-1.0' },
           { id: '' }, // entries without a usable id are dropped
         ],
       });
     };
 
     const models = await fetchImageGenModels(50);
-    expect(models).toEqual(['owner/a', 'owner/b']);
+    expect(models).toEqual([
+      'stabilityai/stable-diffusion-3.5-large-turbo',
+      'stabilityai/stable-diffusion-xl-base-1.0',
+    ]);
     // The pipeline tag is what makes this a text-to-image list.
     expect(recorded[0]).toContain('pipeline_tag=text-to-image');
     // The limit is forwarded so the caller can page.
@@ -367,7 +387,7 @@ describe('Media model lists', () => {
   it('offers a starter list before anything is fetched', () => {
     const defaults = defaultImageGenModels();
     // The model the request path still defaults to must be offered.
-    expect(defaults).toContain('stabilityai/stable-diffusion-2-1');
+    expect(defaults).toContain('stabilityai/stable-diffusion-3.5-large-turbo');
     expect(defaults.length).toBeGreaterThan(0);
   });
 });

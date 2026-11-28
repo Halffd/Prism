@@ -32,6 +32,7 @@ export type BackgroundRequest =
   | { type: 'UPDATE_AI_CONFIG'; data: AIConfig }
   | { type: 'GET_AI_CONFIG' }
   | { type: 'OPEN_CHAT' }
+  | { type: 'OPEN_CHAT_SESSION'; sessionId: string }
   | { type: 'INSERT_PROMPT_SHORTCUT'; content: string }
   | { type: 'TOGGLE_MODE'; mode: PrismToggleMode; value: boolean }
   | { type: 'SET_BADGE_STATE'; state: PrismBadgeState; count?: number };
@@ -43,7 +44,7 @@ export type ContentRequest =
   | { type: 'GET_PAGE_CONTENTS' }
   | { type: 'GET_PAGE_CONTENTS_WITH_LIMIT'; tokenLimit?: number }
   | { type: 'OPEN_CHAT' }
-  | { type: 'INJECT_IFRAME_CHAT' }
+  | { type: 'INJECT_IFRAME_CHAT'; sessionId?: string }
   | { type: 'UPDATE_DISPLAY_MODE'; data: Partial<ExtensionSettings> }
   | { type: 'UPDATE_FONT_SCALE'; scale: number }
   | { type: 'PING' };

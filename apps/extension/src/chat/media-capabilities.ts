@@ -7,7 +7,12 @@ import type {
   VideoGenRequest,
   VideoGenResult,
 } from '@prism/shared-types';
-import { ImageGenerationService } from '@prism/image-gen';
+import {
+  DEFAULT_IMAGE_GENERATION_MODEL,
+  IMAGE_MODEL_OPTIONS,
+  ImageGenerationService,
+  normalizeImageGenerationModel,
+} from '@prism/image-gen';
 
 /**
  * The image-generation model list.
@@ -25,36 +30,33 @@ import { ImageGenerationService } from '@prism/image-gen';
  */
 
 /** The models a fresh install starts from, before the first fetch. */
-const DEFAULT_IMAGE_MODELS: readonly string[] = [
-  'stabilityai/stable-diffusion-2-1',
-  'black-forest-labs/FLUX.1-schnell',
-  'black-forest-labs/FLUX.1-dev',
-  'stabilityai/stable-diffusion-xl-base-1.0',
-  'runwayml/stable-diffusion-v1-5',
-];
+const DEFAULT_IMAGE_MODELS: readonly string[] = IMAGE_MODEL_OPTIONS.map(
+  (model) => model.id,
+);
 
 /** The HF models endpoint that lists text-to-image models. */
 const HF_MODELS_ENDPOINT =
   'https://huggingface.co/api/models?pipeline_tag=text-to-image';
 
 /** Fetch the text-to-image models Hugging Face currently serves. */
-export async function fetchImageGenModels(
-  limit = 100,
-): Promise<string[]> {
+export async function fetchImageGenModels(limit = 100): Promise<string[]> {
   const response = await fetch(`${HF_MODELS_ENDPOINT}&limit=${limit}`, {
     headers: { Accept: 'application/json' },
   });
   if (!response.ok) {
-    throw new Error(
-      `huggingface models list failed: HTTP ${response.status}`,
-    );
+    throw new Error(`huggingface models list failed: HTTP ${response.status}`);
   }
   const body = (await response.json()) as Array<{ id?: string }>;
-  const models = body
+  const listed = body
     .map((entry) => entry.id ?? '')
     .filter((id) => id.length > 0);
+  // The public catalogue carries models the inference providers do not
+  // serve; those are the ones that fail with "No Inference Provider
+  // available". Only the offered catalogue is shown and sent.
+  const offered = new Set(DEFAULT_IMAGE_MODELS);
+  const models = listed.filter((id) => offered.has(id));
   if (models.length === 0) {
-    throw new Error('huggingface returned no text-to-image models');
+    throw new Error('huggingface returned no supported text-to-image models');
   }
   return models;
 }
@@ -202,7 +204,8 @@ export function mergeMediaModels(
  */
 
 /** A capability the user can pick in the media panel. */
-export type MediaCapability = 'image-gen' | 'inpaint' | 'video-gen' | 'model-gen';
+export type MediaCapability =
+  'image-gen' | 'inpaint' | 'video-gen' | 'model-gen';
 
 /** The label shown for each capability. */
 export const MEDIA_CAPABILITY_LABELS: Record<MediaCapability, string> = {
@@ -226,17 +229,16 @@ export const MEDIA_CAPABILITY_PROVIDERS: Record<MediaCapability, string[]> = {
 };
 
 /** The capability that owns a provider, or undefined when unknown. */
-export function capabilityForProvider(provider: string): MediaCapability | undefined {
+export function capabilityForProvider(
+  provider: string,
+): MediaCapability | undefined {
   return (Object.keys(MEDIA_CAPABILITY_PROVIDERS) as MediaCapability[]).find(
-    (capability) =>
-      MEDIA_CAPABILITY_PROVIDERS[capability].includes(provider),
+    (capability) => MEDIA_CAPABILITY_PROVIDERS[capability].includes(provider),
   );
 }
 
 /** The providers of a capability. */
-export function providersForCapability(
-  capability: MediaCapability,
-): string[] {
+export function providersForCapability(capability: MediaCapability): string[] {
   return MEDIA_CAPABILITY_PROVIDERS[capability] ?? [];
 }
 
@@ -262,7 +264,7 @@ export function defaultMediaSettings(): MediaSettings {
     'image-gen': {
       provider: 'huggingface',
       apiKey: '',
-      model: 'stabilityai/stable-diffusion-2-1',
+      model: DEFAULT_IMAGE_GENERATION_MODEL,
     },
     inpaint: { provider: 'stability', apiKey: '', model: '' },
     'video-gen': { provider: 'runway', apiKey: '', model: '' },
@@ -277,9 +279,7 @@ export function defaultMediaSettings(): MediaSettings {
  * stale or hand-edited storage entry cannot leave the panel pointing at
  * a provider that does not exist.
  */
-export function normalizeMediaSettings(
-  stored: unknown,
-): MediaSettings {
+export function normalizeMediaSettings(stored: unknown): MediaSettings {
   const defaults = defaultMediaSettings();
   if (!stored || typeof stored !== 'object') {
     return defaults;
@@ -300,9 +300,13 @@ export function normalizeMediaSettings(
     result[capability] = {
       provider,
       apiKey:
-        typeof entry.apiKey === 'string' ? entry.apiKey : defaults[capability].apiKey,
+        typeof entry.apiKey === 'string'
+          ? entry.apiKey
+          : defaults[capability].apiKey,
       model:
-        typeof entry.model === 'string' ? entry.model : defaults[capability].model,
+        typeof entry.model === 'string'
+          ? entry.model
+          : defaults[capability].model,
     };
   }
   return result;
@@ -320,8 +324,7 @@ export function mediaApiKey(
   aiConfig?: AIConfig,
 ): string {
   const providerKeys = aiConfig?.providerKeys as
-    | Record<string, string | undefined>
-    | undefined;
+    Record<string, string | undefined> | undefined;
   const providerKey = providerKeys?.[settings.provider];
   if (providerKey?.trim()) {
     return providerKey.trim();
@@ -358,7 +361,9 @@ export async function generateImage(
   }
   const apiKey = mediaApiKey(settings, aiConfig);
   if (!apiKey) {
-    throw new MediaCapabilityError('An API key is required for image generation.');
+    throw new MediaCapabilityError(
+      'An API key is required for image generation.',
+    );
   }
   // The chosen model is the one sent. `settings.model` is required by the
   // settings shape and the panel's loader fills it from the catalogue, so
@@ -366,7 +371,7 @@ export async function generateImage(
   // the user not picking — the default is that safety net, not a
   // substitute for the list the panel shows.
   const service = new ImageGenerationService({
-    model: settings.model || defaultImageGenModels()[0],
+    model: normalizeImageGenerationModel(settings.model),
     apiKey,
   });
   const result = await service.generateImage(trimmed);
@@ -481,7 +486,9 @@ export async function inpaint(
   aiConfig?: AIConfig,
 ): Promise<MediaResult> {
   if (!params.image.trim() || !params.mask.trim()) {
-    throw new MediaCapabilityError('Inpainting needs a source image and a mask.');
+    throw new MediaCapabilityError(
+      'Inpainting needs a source image and a mask.',
+    );
   }
   client.setCapabilityProvider('inpaint', settings.provider, {
     apiKey: mediaApiKey(settings, aiConfig),
@@ -489,9 +496,7 @@ export async function inpaint(
   });
   const response = await client.inpaint(buildInpaintRequest(params));
   if (!response.success || !response.data) {
-    throw new MediaCapabilityError(
-      response.error || 'Inpainting failed.',
-    );
+    throw new MediaCapabilityError(response.error || 'Inpainting failed.');
   }
   const url = response.data.imageUrl;
   if (!url) {
@@ -576,7 +581,9 @@ export async function loadMediaSettings(): Promise<MediaSettings> {
 }
 
 /** Save the media settings to extension storage. */
-export async function saveMediaSettings(settings: MediaSettings): Promise<void> {
+export async function saveMediaSettings(
+  settings: MediaSettings,
+): Promise<void> {
   await chrome.storage.local.set({
     [MEDIA_SETTINGS_STORAGE_KEY]: settings,
   });
