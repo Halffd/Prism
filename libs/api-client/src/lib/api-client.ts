@@ -246,7 +246,10 @@ export class UnifiedAIClient {
         this.aiConfig?.providerKeys?.[this.aiConfig?.provider] ||
         this.aiConfig?.apiKey ||
         '',
-      apiUrl: config?.apiUrl || this.aiConfig?.apiUrl,
+      // A caller that passes an empty URL means "no URL of its own": the
+      // service keeps its own provider default rather than inheriting the
+      // chat config's address, which belongs to a different backend.
+      apiUrl: config?.apiUrl ?? this.aiConfig?.apiUrl,
       model: config?.model || this.aiConfig?.model,
     };
     const service = AIFactory.create(capability, provider, sc);

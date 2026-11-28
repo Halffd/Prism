@@ -29,6 +29,17 @@ export interface WasmCoreModule {
   media_a1111_body(reqJson: string): string;
   media_a1111_img2img_body(reqJson: string): string;
   media_comfyui_workflow(reqJson: string, checkpoint: string): string;
+  media_comfyui_video_workflow(
+    reqJson: string,
+    checkpoint: string,
+    motionModel: string,
+  ): string;
+  media_comfyui_pick_option(
+    body: string,
+    node: string,
+    input: string,
+    wanted: string,
+  ): string;
   media_native_png_data_url(reqJson: string): string;
   media_parse_a1111_image(body: string): string;
   media_parse_a1111_images(body: string): string;
@@ -433,6 +444,37 @@ export function buildComfyUiWorkflow(
 ): JsonBody {
   return unwrapCoreResult<JsonBody>(
     core.media_comfyui_workflow(JSON.stringify(req), checkpoint),
+  );
+}
+
+/** The ComfyUI video workflow: an AnimateDiff motion module over the
+ *  checkpoint, sampled for the request's duration and encoded to MP4. */
+export function buildComfyUiVideoWorkflow(
+  core: WasmCore,
+  req: MediaRequestInput,
+  checkpoint: string,
+  motionModel: string,
+): JsonBody {
+  return unwrapCoreResult<JsonBody>(
+    core.media_comfyui_video_workflow(
+      JSON.stringify(req),
+      checkpoint,
+      motionModel,
+    ),
+  );
+}
+
+/** Resolve one option (a checkpoint filename, a motion module name) from
+ *  a ComfyUI `/object_info/<node>` response. */
+export function comfyUiPickOption(
+  core: WasmCore,
+  body: string,
+  node: string,
+  input: string,
+  wanted?: string | null,
+): string {
+  return unwrapCoreResult<string>(
+    core.media_comfyui_pick_option(body, node, input, wanted ?? ''),
   );
 }
 

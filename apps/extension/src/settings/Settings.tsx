@@ -2332,7 +2332,8 @@ export function Settings({ onClose }: SettingsProps) {
           <small className="form-hint">
             Keys for inpainting, video generation and 3D model generation. The
             media panel picks the provider for each capability; a key stored
-            for the chat provider is used as a fallback.
+            for the chat provider is used as a fallback. A local backend —
+            ComfyUI for video — needs no key.
           </small>
           {(
             ['inpaint', 'video-gen', 'model-gen'] as const

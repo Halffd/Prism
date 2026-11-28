@@ -336,6 +336,23 @@ export const MediaPanel: React.FC<MediaPanelProps> = ({ client, aiConfig }) => {
           )}
         </select>
 
+      {/*
+        The backend's own address. A local install (ComfyUI) is often on
+        another host or port than the default, and the chat provider's
+        URL is not a media endpoint — so the capability owns this field.
+        Blank means the provider's own default.
+      */}
+      {capability === 'video-gen' && (
+        <input
+          type="text"
+          value={current.baseUrl ?? ''}
+          onChange={(e) => updateCurrent({ baseUrl: e.target.value })}
+          placeholder="Backend URL (optional, e.g. http://127.0.0.1:8188)"
+          disabled={busy}
+          aria-label="Video backend URL"
+        />
+      )}
+
         {/*
           Only a user-added id can be removed this way: a catalogue model
           the user dislikes would just be re-fetched on the next load, so a

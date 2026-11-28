@@ -24,7 +24,7 @@ extension has no business ingesting documents or running tool loops.
 | Per-provider model cache                     | done    | ModelRecentsEditor, free-form model input                                    |
 | Themes (6)                                   | done    | data-theme system + picker in Settings                                       |
 | Auto model selection                         | partial | Auto button exists; refined per-task routing lives in TUI/desktop            |
-| Media capabilities (image/inpaint/video/3D) | done    | MediaPanel in Popup + standalone chat; per-capability provider + key in Settings (`media-capabilities.ts`) |
+| Media capabilities (image/inpaint/video/3D) | done    | MediaPanel in Popup + standalone chat; per-capability provider + key in Settings (`media-capabilities.ts`). Video also runs locally: `ComfyUIVideoGenService` in `libs/video-gen` queues the core's AnimateDiff graph on a local install (no key), and the panel's video provider list carries `comfyui` |
 | Multi-image (vision) chat input             | done    | Attached images ride the core vision wire format; OpenAI-compatible providers go through the core, Gemini/Claude keep their native payload |
 | Blaze-style snippets (trigger expansion)   | done    | `Snippet` model in shared-types; typed triggers expand in any editor on the page (standalone/anywhere modes); optional per-snippet keyboard binding; SnippetManager in the Popup; 10 built-in snippets |
 | Page-level hotkeys                         | done    | `hotkey-engine.ts` in the content script; `Ctrl+Shift+…` works anywhere on the page, not just in the popup; rebindable in Settings; page-context uses `Ctrl+Shift+G` because the browser reserves `Ctrl+Shift+P` for the extension's own popup command |

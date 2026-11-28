@@ -224,7 +224,7 @@ export const MEDIA_CAPABILITY_LABELS: Record<MediaCapability, string> = {
 export const MEDIA_CAPABILITY_PROVIDERS: Record<MediaCapability, string[]> = {
   'image-gen': ['huggingface'],
   inpaint: ['stability', 'huggingface', 'fireworks'],
-  'video-gen': ['runway', 'kling', 'luma'],
+  'video-gen': ['runway', 'kling', 'luma', 'comfyui'],
   'model-gen': ['meshy', 'tripo'],
 };
 
@@ -250,6 +250,15 @@ export interface MediaCapabilitySettings {
   apiKey: string;
   /** The model id, when the provider selects one by name. */
   model: string;
+  /**
+   * The provider's base URL, when the user set one.
+   *
+   * A local backend — ComfyUI for video — often sits on another host or
+   * port than its default, so the capability owns the address instead of
+   * inheriting the chat provider's URL. Empty means "the provider's own
+   * default", never the chat config's.
+   */
+  baseUrl?: string;
 }
 
 /** The persisted settings of every capability. */
@@ -266,9 +275,9 @@ export function defaultMediaSettings(): MediaSettings {
       apiKey: '',
       model: DEFAULT_IMAGE_GENERATION_MODEL,
     },
-    inpaint: { provider: 'stability', apiKey: '', model: '' },
-    'video-gen': { provider: 'runway', apiKey: '', model: '' },
-    'model-gen': { provider: 'meshy', apiKey: '', model: '' },
+    inpaint: { provider: 'stability', apiKey: '', model: '', baseUrl: '' },
+    'video-gen': { provider: 'runway', apiKey: '', model: '', baseUrl: '' },
+    'model-gen': { provider: 'meshy', apiKey: '', model: '', baseUrl: '' },
   };
 }
 
@@ -307,6 +316,10 @@ export function normalizeMediaSettings(stored: unknown): MediaSettings {
         typeof entry.model === 'string'
           ? entry.model
           : defaults[capability].model,
+      baseUrl:
+        typeof entry.baseUrl === 'string'
+          ? entry.baseUrl
+          : (defaults[capability].baseUrl ?? ''),
     };
   }
   return result;
@@ -453,7 +466,7 @@ export interface MediaCapabilityClient {
   setCapabilityProvider(
     capability: string,
     provider: string,
-    config?: { apiKey?: string; model?: string },
+    config?: { apiKey?: string; model?: string; apiUrl?: string },
   ): void;
   inpaint(request: InpaintRequest): Promise<MediaApiResponse<InpaintResult>>;
   modelGen(request: ModelGenRequest): Promise<MediaApiResponse<ModelGenResult>>;
@@ -526,6 +539,10 @@ export async function generateVideo(
   client.setCapabilityProvider('video-gen', settings.provider, {
     apiKey: mediaApiKey(settings, aiConfig),
     model: settings.model || undefined,
+    // The capability's own address, never the chat provider's: a local
+    // backend listens on the user's machine, and a chat URL pointed at
+    // it would silence the render. Empty keeps the provider's default.
+    apiUrl: settings.baseUrl?.trim() || '',
   });
   const response = await client.videoGen(buildVideoRequest(params));
   if (!response.success || !response.data) {

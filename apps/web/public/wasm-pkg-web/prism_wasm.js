@@ -347,6 +347,43 @@ export function agent_subagent_clamp_tools(name, advertised) {
 }
 
 /**
+ * Forced-model resolution for one subagent — the daemon's documented
+ * order: the spec's `forced_model`, then the session host model, then
+ * the provider default. Returns `{model, tier: subagent_forced|session|
+ * provider_default}` or JSON error when nothing resolves.
+ * @param {string} name
+ * @param {string} session_model
+ * @param {string | null} [provider_default]
+ * @returns {string}
+ */
+export function agent_subagent_resolve_model(name, session_model, provider_default) {
+    let deferred4_0;
+    let deferred4_1;
+    try {
+        let ptr0, len0, ptr1, len1, ptr2, len2;
+        try {
+            ptr0 = passStringToWasm0(name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(session_model, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+            ptr2 = isLikeNone(provider_default) ? 0 : passStringToWasm0(provider_default, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len2 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.agent_subagent_resolve_model(ptr0, len0, ptr1, len1, ptr2, len2);
+        deferred4_0 = ret[0];
+        deferred4_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+    }
+}
+
+/**
  * List the shipped subagent registry (names + tool allowlists). The
  * surfaces use it to advertise `task_*` tools.
  * @returns {string}
@@ -454,6 +491,77 @@ export function apply_thinking(messages_json) {
 }
 
 /**
+ * Build a backup envelope from conversations.
+ *
+ * Input: JSON `{"conversations": [...], "now_ms": n?}`.
+ * Returns JSON `{"Ok": <BackupEnvelope>}` / `{"Err": message}`.
+ * @param {string} req_json
+ * @returns {string}
+ */
+export function backup_export(req_json) {
+    let deferred2_0;
+    let deferred2_1;
+    try {
+        const ptr0 = passStringToWasm0(req_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.backup_export(ptr0, len0);
+        deferred2_0 = ret[0];
+        deferred2_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+    }
+}
+
+/**
+ * Import a backup file into an existing conversation list.
+ *
+ * Input: JSON `{"raw": "<file text>", "existing": [<Conversation>...],
+ * "mode": "replace" | "merge"}`. Returns the merged list plus the
+ * outcome.
+ * @param {string} req_json
+ * @returns {string}
+ */
+export function backup_import(req_json) {
+    let deferred2_0;
+    let deferred2_1;
+    try {
+        const ptr0 = passStringToWasm0(req_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.backup_import(ptr0, len0);
+        deferred2_0 = ret[0];
+        deferred2_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+    }
+}
+
+/**
+ * Parse a backup file.
+ *
+ * Returns JSON `{"Ok": [<Conversation>...]}` on success, or
+ * `{"Err": {"Corrupt": {"reason": "..."}}}` /
+ * `{"Err": {"Unsupported": {"version": n}}}` on failure.
+ * @param {string} raw
+ * @returns {string}
+ */
+export function backup_parse(raw) {
+    let deferred2_0;
+    let deferred2_1;
+    try {
+        const ptr0 = passStringToWasm0(raw, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.backup_parse(ptr0, len0);
+        deferred2_0 = ret[0];
+        deferred2_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+    }
+}
+
+/**
  * Build the prism-api `/api/chat` POST body.
  * Input: JSON `ApiChatRequest`. Returns `{"Ok": body}` / `{"Err": ...}`.
  * @param {string} req_json
@@ -542,6 +650,29 @@ export function build_stream_body(req_json) {
 }
 
 /**
+ * Trim context items to fit a token budget.
+ *
+ * Input: JSON `{"items": [<ContextItem>...], "max_tokens": n}`.
+ * Returns JSON `{"Ok": [<ContextItem>...]}` / `{"Err": message}`.
+ * @param {string} req_json
+ * @returns {string}
+ */
+export function context_apply_budget(req_json) {
+    let deferred2_0;
+    let deferred2_1;
+    try {
+        const ptr0 = passStringToWasm0(req_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.context_apply_budget(ptr0, len0);
+        deferred2_0 = ret[0];
+        deferred2_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+    }
+}
+
+/**
  * Default settings as JSON.
  * @returns {string}
  */
@@ -596,6 +727,18 @@ export function empty_lore_scan() {
 }
 
 /**
+ * Estimate the token cost of a string.
+ * @param {string} text
+ * @returns {number}
+ */
+export function estimate_tokens(text) {
+    const ptr0 = passStringToWasm0(text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.estimate_tokens(ptr0, len0);
+    return ret >>> 0;
+}
+
+/**
  * Expand SillyTavern macros in a template.
  * Input: JSON `[template, MacroContext]`. Returns the expanded string.
  * @param {string} template
@@ -623,6 +766,113 @@ export function expand_macros(template, context_json) {
         return getStringFromWasm0(ret[0], ret[1]);
     } finally {
         wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+    }
+}
+
+/**
+ * Merge a document that arrived over the API into the local one.
+ * @param {string} local_json
+ * @param {string} incoming_json
+ * @returns {string}
+ */
+export function graph_merge(local_json, incoming_json) {
+    let deferred3_0;
+    let deferred3_1;
+    try {
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passStringToWasm0(local_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(incoming_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.graph_merge(ptr0, len0, ptr1, len1);
+        deferred3_0 = ret[0];
+        deferred3_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+    }
+}
+
+/**
+ * The node graph's palette: kinds, ports and knobs, straight from the
+ * core so a browser renders the same definitions the desktop does.
+ * @returns {string}
+ */
+export function graph_node_defs() {
+    let deferred1_0;
+    let deferred1_1;
+    try {
+        const ret = wasm.graph_node_defs();
+        deferred1_0 = ret[0];
+        deferred1_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+    }
+}
+
+/**
+ * Whether a document is renderable, and why not when it is not.
+ * @param {string} doc_json
+ * @returns {string}
+ */
+export function graph_problems(doc_json) {
+    let deferred2_0;
+    let deferred2_1;
+    try {
+        const ptr0 = passStringToWasm0(doc_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.graph_problems(ptr0, len0);
+        deferred2_0 = ret[0];
+        deferred2_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+    }
+}
+
+/**
+ * A starting drawing, for a host with nothing stored yet.
+ * @returns {string}
+ */
+export function graph_starter() {
+    let deferred1_0;
+    let deferred1_1;
+    try {
+        const ret = wasm.graph_starter();
+        deferred1_0 = ret[0];
+        deferred1_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+    }
+}
+
+/**
+ * Flatten a graph document into the request a host would send. Returns
+ * the `{"Ok":...}` / `{"Err":...}` envelope the JS bridge unwraps, so a
+ * host fails as a value rather than an exception.
+ * @param {string} doc_json
+ * @returns {string}
+ */
+export function graph_to_request(doc_json) {
+    let deferred2_0;
+    let deferred2_1;
+    try {
+        const ptr0 = passStringToWasm0(doc_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.graph_to_request(ptr0, len0);
+        deferred2_0 = ret[0];
+        deferred2_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
     }
 }
 
@@ -720,6 +970,82 @@ export function media_comfyui_output_from_history(body) {
         return getStringFromWasm0(ret[0], ret[1]);
     } finally {
         wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+    }
+}
+
+/**
+ * Pick one option out of a ComfyUI `/object_info/<node>` response: the
+ * wanted value when the install has it, otherwise the first one.
+ * @param {string} body
+ * @param {string} node
+ * @param {string} input
+ * @param {string} wanted
+ * @returns {string}
+ */
+export function media_comfyui_pick_option(body, node, input, wanted) {
+    let deferred5_0;
+    let deferred5_1;
+    try {
+        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3;
+        try {
+            ptr0 = passStringToWasm0(body, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(node, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+            ptr2 = passStringToWasm0(input, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len2 = WASM_VECTOR_LEN;
+            ptr3 = passStringToWasm0(wanted, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len3 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 1, 1); }
+            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.media_comfyui_pick_option(ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3);
+        deferred5_0 = ret[0];
+        deferred5_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
+    }
+}
+
+/**
+ * Build the ComfyUI video workflow: an AnimateDiff motion module over the
+ * checkpoint, sampled for `duration` frames and encoded to MP4 by
+ * VideoHelperSuite. `motion_model` is the filename discovered from
+ * `/object_info/ADE_AnimateDiffLoaderGen1`.
+ * @param {string} req_json
+ * @param {string} checkpoint
+ * @param {string} motion_model
+ * @returns {string}
+ */
+export function media_comfyui_video_workflow(req_json, checkpoint, motion_model) {
+    let deferred4_0;
+    let deferred4_1;
+    try {
+        let ptr0, len0, ptr1, len1, ptr2, len2;
+        try {
+            ptr0 = passStringToWasm0(req_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(checkpoint, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+            ptr2 = passStringToWasm0(motion_model, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len2 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.media_comfyui_video_workflow(ptr0, len0, ptr1, len1, ptr2, len2);
+        deferred4_0 = ret[0];
+        deferred4_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
     }
 }
 
@@ -1084,6 +1410,142 @@ export function scan_lore(chat_text, history_json, book_json) {
         return getStringFromWasm0(ret[0], ret[1]);
     } finally {
         wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+    }
+}
+
+/**
+ * Search messages across conversations.
+ *
+ * Input: JSON `{"conversations": [<Conversation>...], "query": <SearchQuery>}`.
+ * Returns JSON `{"Ok": [<SearchHit>...]}` / `{"Err": message}`.
+ * @param {string} req_json
+ * @returns {string}
+ */
+export function search_messages(req_json) {
+    let deferred2_0;
+    let deferred2_1;
+    try {
+        const ptr0 = passStringToWasm0(req_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.search_messages(ptr0, len0);
+        deferred2_0 = ret[0];
+        deferred2_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+    }
+}
+
+/**
+ * Replace one message's content, keeping the rest of the transcript.
+ * @param {string} req_json
+ * @returns {string}
+ */
+export function session_edit_message(req_json) {
+    let deferred2_0;
+    let deferred2_1;
+    try {
+        const ptr0 = passStringToWasm0(req_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.session_edit_message(ptr0, len0);
+        deferred2_0 = ret[0];
+        deferred2_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+    }
+}
+
+/**
+ * Fork a conversation at `at_index` into a new branch.
+ *
+ * Input: JSON `{"conversation": <Conversation>, "at_index": n,
+ * "new_id": "..."}`. The new id and the timestamp are supplied by the
+ * host so the result is deterministic and testable.
+ *
+ * Returns JSON `{"Ok": <forked Conversation>}` /
+ * `{"Err": message}`.
+ * @param {string} req_json
+ * @returns {string}
+ */
+export function session_fork_branch(req_json) {
+    let deferred2_0;
+    let deferred2_1;
+    try {
+        const ptr0 = passStringToWasm0(req_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.session_fork_branch(ptr0, len0);
+        deferred2_0 = ret[0];
+        deferred2_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+    }
+}
+
+/**
+ * Overwrite one message and drop the stale tail after it.
+ *
+ * Input: JSON `{"conversation": <Conversation>, "at_index": n,
+ * "content": "...", "now_ms": n?}`. The conversation is mutated and
+ * returned in full.
+ * @param {string} req_json
+ * @returns {string}
+ */
+export function session_overwrite_at(req_json) {
+    let deferred2_0;
+    let deferred2_1;
+    try {
+        const ptr0 = passStringToWasm0(req_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.session_overwrite_at(ptr0, len0);
+        deferred2_0 = ret[0];
+        deferred2_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+    }
+}
+
+/**
+ * Set a message's read flag. Returns the conversation.
+ * @param {string} req_json
+ * @returns {string}
+ */
+export function session_set_message_read(req_json) {
+    let deferred2_0;
+    let deferred2_1;
+    try {
+        const ptr0 = passStringToWasm0(req_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.session_set_message_read(ptr0, len0);
+        deferred2_0 = ret[0];
+        deferred2_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+    }
+}
+
+/**
+ * Add or remove a tag on one message. Returns the conversation.
+ *
+ * `remove: true` removes the tag instead of adding it.
+ * @param {string} req_json
+ * @returns {string}
+ */
+export function session_set_message_tag(req_json) {
+    let deferred2_0;
+    let deferred2_1;
+    try {
+        const ptr0 = passStringToWasm0(req_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.session_set_message_tag(ptr0, len0);
+        deferred2_0 = ret[0];
+        deferred2_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
     }
 }
 

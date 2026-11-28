@@ -1,1 +1,10 @@
-{ "name": "@prism/video-gen", "version": "0.0.1", "main": "./src/index.ts", "types": "./src/index.ts" }
+{
+  "name": "@prism/video-gen",
+  "version": "0.0.1",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "dependencies": {
+    "@prism/ai-core": "*",
+    "@prism/shared-types": "*"
+  }
+}

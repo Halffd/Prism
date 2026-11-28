@@ -1010,6 +1010,84 @@ function media_comfyui_output_from_history(body) {
 exports.media_comfyui_output_from_history = media_comfyui_output_from_history;
 
 /**
+ * Pick one option out of a ComfyUI `/object_info/<node>` response: the
+ * wanted value when the install has it, otherwise the first one.
+ * @param {string} body
+ * @param {string} node
+ * @param {string} input
+ * @param {string} wanted
+ * @returns {string}
+ */
+function media_comfyui_pick_option(body, node, input, wanted) {
+    let deferred5_0;
+    let deferred5_1;
+    try {
+        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3;
+        try {
+            ptr0 = passStringToWasm0(body, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(node, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+            ptr2 = passStringToWasm0(input, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len2 = WASM_VECTOR_LEN;
+            ptr3 = passStringToWasm0(wanted, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len3 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 1, 1); }
+            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.media_comfyui_pick_option(ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3);
+        deferred5_0 = ret[0];
+        deferred5_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
+    }
+}
+exports.media_comfyui_pick_option = media_comfyui_pick_option;
+
+/**
+ * Build the ComfyUI video workflow: an AnimateDiff motion module over the
+ * checkpoint, sampled for `duration` frames and encoded to MP4 by
+ * VideoHelperSuite. `motion_model` is the filename discovered from
+ * `/object_info/ADE_AnimateDiffLoaderGen1`.
+ * @param {string} req_json
+ * @param {string} checkpoint
+ * @param {string} motion_model
+ * @returns {string}
+ */
+function media_comfyui_video_workflow(req_json, checkpoint, motion_model) {
+    let deferred4_0;
+    let deferred4_1;
+    try {
+        let ptr0, len0, ptr1, len1, ptr2, len2;
+        try {
+            ptr0 = passStringToWasm0(req_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(checkpoint, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+            ptr2 = passStringToWasm0(motion_model, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len2 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.media_comfyui_video_workflow(ptr0, len0, ptr1, len1, ptr2, len2);
+        deferred4_0 = ret[0];
+        deferred4_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+    }
+}
+exports.media_comfyui_video_workflow = media_comfyui_video_workflow;
+
+/**
  * Build a ComfyUI API-format workflow graph. `checkpoint` is the filename
  * discovered from `/object_info`; the core fills in every other node.
  * @param {string} req_json

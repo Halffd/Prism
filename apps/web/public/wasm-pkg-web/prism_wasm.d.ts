@@ -88,6 +88,14 @@ export function agent_sandbox_policy_check(policy_json: string): string;
 export function agent_subagent_clamp_tools(name: string, advertised: string[]): string;
 
 /**
+ * Forced-model resolution for one subagent — the daemon's documented
+ * order: the spec's `forced_model`, then the session host model, then
+ * the provider default. Returns `{model, tier: subagent_forced|session|
+ * provider_default}` or JSON error when nothing resolves.
+ */
+export function agent_subagent_resolve_model(name: string, session_model: string, provider_default?: string | null): string;
+
+/**
  * List the shipped subagent registry (names + tool allowlists). The
  * surfaces use it to advertise `task_*` tools.
  */
@@ -123,6 +131,32 @@ export function agent_tool_repair(raw_input: string): string;
 export function apply_thinking(messages_json: string): string;
 
 /**
+ * Build a backup envelope from conversations.
+ *
+ * Input: JSON `{"conversations": [...], "now_ms": n?}`.
+ * Returns JSON `{"Ok": <BackupEnvelope>}` / `{"Err": message}`.
+ */
+export function backup_export(req_json: string): string;
+
+/**
+ * Import a backup file into an existing conversation list.
+ *
+ * Input: JSON `{"raw": "<file text>", "existing": [<Conversation>...],
+ * "mode": "replace" | "merge"}`. Returns the merged list plus the
+ * outcome.
+ */
+export function backup_import(req_json: string): string;
+
+/**
+ * Parse a backup file.
+ *
+ * Returns JSON `{"Ok": [<Conversation>...]}` on success, or
+ * `{"Err": {"Corrupt": {"reason": "..."}}}` /
+ * `{"Err": {"Unsupported": {"version": n}}}` on failure.
+ */
+export function backup_parse(raw: string): string;
+
+/**
  * Build the prism-api `/api/chat` POST body.
  * Input: JSON `ApiChatRequest`. Returns `{"Ok": body}` / `{"Err": ...}`.
  */
@@ -151,6 +185,14 @@ export function build_prompt(request_json: string): string;
 export function build_stream_body(req_json: string): string;
 
 /**
+ * Trim context items to fit a token budget.
+ *
+ * Input: JSON `{"items": [<ContextItem>...], "max_tokens": n}`.
+ * Returns JSON `{"Ok": [<ContextItem>...]}` / `{"Err": message}`.
+ */
+export function context_apply_budget(req_json: string): string;
+
+/**
  * Default settings as JSON.
  */
 export function default_settings_json(): string;
@@ -166,10 +208,43 @@ export function derive_title(messages_json: string): string;
 export function empty_lore_scan(): string;
 
 /**
+ * Estimate the token cost of a string.
+ */
+export function estimate_tokens(text: string): number;
+
+/**
  * Expand SillyTavern macros in a template.
  * Input: JSON `[template, MacroContext]`. Returns the expanded string.
  */
 export function expand_macros(template: string, context_json: string): string;
+
+/**
+ * Merge a document that arrived over the API into the local one.
+ */
+export function graph_merge(local_json: string, incoming_json: string): string;
+
+/**
+ * The node graph's palette: kinds, ports and knobs, straight from the
+ * core so a browser renders the same definitions the desktop does.
+ */
+export function graph_node_defs(): string;
+
+/**
+ * Whether a document is renderable, and why not when it is not.
+ */
+export function graph_problems(doc_json: string): string;
+
+/**
+ * A starting drawing, for a host with nothing stored yet.
+ */
+export function graph_starter(): string;
+
+/**
+ * Flatten a graph document into the request a host would send. Returns
+ * the `{"Ok":...}` / `{"Err":...}` envelope the JS bridge unwraps, so a
+ * host fails as a value rather than an exception.
+ */
+export function graph_to_request(doc_json: string): string;
 
 /**
  * Position labels for UI dropdowns: JSON array of
@@ -193,6 +268,20 @@ export function media_comfyui_image_from_history(body: string): string;
  * ComfyUI history entry: `[filename, subfolder, type]`.
  */
 export function media_comfyui_output_from_history(body: string): string;
+
+/**
+ * Pick one option out of a ComfyUI `/object_info/<node>` response: the
+ * wanted value when the install has it, otherwise the first one.
+ */
+export function media_comfyui_pick_option(body: string, node: string, input: string, wanted: string): string;
+
+/**
+ * Build the ComfyUI video workflow: an AnimateDiff motion module over the
+ * checkpoint, sampled for `duration` frames and encoded to MP4 by
+ * VideoHelperSuite. `motion_model` is the filename discovered from
+ * `/object_info/ADE_AnimateDiffLoaderGen1`.
+ */
+export function media_comfyui_video_workflow(req_json: string, checkpoint: string, motion_model: string): string;
 
 /**
  * Build a ComfyUI API-format workflow graph. `checkpoint` is the filename
@@ -289,6 +378,52 @@ export function providers_json(): string;
 export function scan_lore(chat_text: string, history_json: string, book_json: string): string;
 
 /**
+ * Search messages across conversations.
+ *
+ * Input: JSON `{"conversations": [<Conversation>...], "query": <SearchQuery>}`.
+ * Returns JSON `{"Ok": [<SearchHit>...]}` / `{"Err": message}`.
+ */
+export function search_messages(req_json: string): string;
+
+/**
+ * Replace one message's content, keeping the rest of the transcript.
+ */
+export function session_edit_message(req_json: string): string;
+
+/**
+ * Fork a conversation at `at_index` into a new branch.
+ *
+ * Input: JSON `{"conversation": <Conversation>, "at_index": n,
+ * "new_id": "..."}`. The new id and the timestamp are supplied by the
+ * host so the result is deterministic and testable.
+ *
+ * Returns JSON `{"Ok": <forked Conversation>}` /
+ * `{"Err": message}`.
+ */
+export function session_fork_branch(req_json: string): string;
+
+/**
+ * Overwrite one message and drop the stale tail after it.
+ *
+ * Input: JSON `{"conversation": <Conversation>, "at_index": n,
+ * "content": "...", "now_ms": n?}`. The conversation is mutated and
+ * returned in full.
+ */
+export function session_overwrite_at(req_json: string): string;
+
+/**
+ * Set a message's read flag. Returns the conversation.
+ */
+export function session_set_message_read(req_json: string): string;
+
+/**
+ * Add or remove a tag on one message. Returns the conversation.
+ *
+ * `remove: true` removes the tag instead of adding it.
+ */
+export function session_set_message_tag(req_json: string): string;
+
+/**
  * Strip `<thinking>` blocks. Returns `[cleaned_content, reasoning_or_null]`.
  */
 export function strip_thinking(content: string): string;
@@ -310,6 +445,7 @@ export interface InitOutput {
     readonly agent_run: (a: number, b: number, c: number, d: any, e: number, f: number, g: number) => [number, number];
     readonly agent_sandbox_policy_check: (a: number, b: number) => [number, number];
     readonly agent_subagent_clamp_tools: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly agent_subagent_resolve_model: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
     readonly agent_subagents_list: () => [number, number];
     readonly agent_tool_clamp: (a: number, b: number) => [number, number];
     readonly agent_tool_classify: (a: number, b: number) => [number, number];
@@ -319,20 +455,32 @@ export interface InitOutput {
     readonly agentregistry_register: (a: number, b: number) => void;
     readonly agentregistry_set_permission: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly apply_thinking: (a: number, b: number) => [number, number];
+    readonly backup_export: (a: number, b: number) => [number, number];
+    readonly backup_import: (a: number, b: number) => [number, number];
+    readonly backup_parse: (a: number, b: number) => [number, number];
     readonly build_api_chat_body: (a: number, b: number) => [number, number];
     readonly build_ollama_body: (a: number, b: number) => [number, number];
     readonly build_prompt: (a: number, b: number) => [number, number];
     readonly build_stream_body: (a: number, b: number) => [number, number];
+    readonly context_apply_budget: (a: number, b: number) => [number, number];
     readonly default_settings_json: () => [number, number];
     readonly derive_title: (a: number, b: number) => [number, number];
     readonly empty_lore_scan: () => [number, number];
+    readonly estimate_tokens: (a: number, b: number) => number;
     readonly expand_macros: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly graph_merge: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly graph_node_defs: () => [number, number];
+    readonly graph_problems: (a: number, b: number) => [number, number];
+    readonly graph_starter: () => [number, number];
+    readonly graph_to_request: (a: number, b: number) => [number, number];
     readonly jstool_new: (a: number, b: number, c: number, d: number, e: any) => number;
     readonly lore_position_labels: () => [number, number];
     readonly media_a1111_body: (a: number, b: number) => [number, number];
     readonly media_a1111_img2img_body: (a: number, b: number) => [number, number];
     readonly media_comfyui_image_from_history: (a: number, b: number) => [number, number];
     readonly media_comfyui_output_from_history: (a: number, b: number) => [number, number];
+    readonly media_comfyui_pick_option: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number];
+    readonly media_comfyui_video_workflow: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
     readonly media_comfyui_workflow: (a: number, b: number, c: number, d: number) => [number, number];
     readonly media_default_base_url: (a: number, b: number) => [number, number];
     readonly media_defaults: () => [number, number];
@@ -355,6 +503,12 @@ export interface InitOutput {
     readonly parse_models_response: (a: number, b: number) => [number, number];
     readonly providers_json: () => [number, number];
     readonly scan_lore: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
+    readonly search_messages: (a: number, b: number) => [number, number];
+    readonly session_edit_message: (a: number, b: number) => [number, number];
+    readonly session_fork_branch: (a: number, b: number) => [number, number];
+    readonly session_overwrite_at: (a: number, b: number) => [number, number];
+    readonly session_set_message_read: (a: number, b: number) => [number, number];
+    readonly session_set_message_tag: (a: number, b: number) => [number, number];
     readonly ssedecoder_feed: (a: number, b: number, c: number) => [number, number];
     readonly ssedecoder_finish: (a: number) => [number, number];
     readonly ssedecoder_is_done: (a: number) => number;

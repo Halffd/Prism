@@ -51,6 +51,7 @@ import {
   RunwayVideoGenService,
   KlingVideoGenService,
   LumaVideoGenService,
+  ComfyUIVideoGenService,
 } from '@prism/video-gen';
 import {
   OpenAILLMService,
@@ -207,6 +208,7 @@ const videoGenFactories: Record<string, ServiceFactory<VideoGenService>> = {
   runway: { create: (c) => new RunwayVideoGenService(c) },
   kling: { create: (c) => new KlingVideoGenService(c) },
   luma: { create: (c) => new LumaVideoGenService(c) },
+  comfyui: { create: (c) => new ComfyUIVideoGenService(c) },
 };
 
 const llmFactories: Record<string, ServiceFactory<LLMService>> = {

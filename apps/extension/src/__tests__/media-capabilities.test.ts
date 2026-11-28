@@ -76,6 +76,7 @@ describe('Media capabilities', () => {
   it('knows which capability a provider serves', () => {
     expect(capabilityForProvider('stability')).toBe('inpaint');
     expect(capabilityForProvider('runway')).toBe('video-gen');
+    expect(capabilityForProvider('comfyui')).toBe('video-gen');
     expect(capabilityForProvider('meshy')).toBe('model-gen');
     expect(capabilityForProvider('openai')).toBeUndefined();
   });
@@ -83,7 +84,7 @@ describe('Media capabilities', () => {
   it('offers a provider list per capability', () => {
     expect(providersForCapability('inpaint')).toContain('stability');
     expect(providersForCapability('video-gen')).toEqual(
-      expect.arrayContaining(['runway', 'kling', 'luma']),
+      expect.arrayContaining(['runway', 'kling', 'luma', 'comfyui']),
     );
     expect(providersForCapability('model-gen')).toEqual(
       expect.arrayContaining(['meshy', 'tripo']),
@@ -214,6 +215,38 @@ describe('Media capabilities', () => {
     });
   });
 
+  it('routes video generation to a local backend without a key', async () => {
+    const { client, calls } = recordingClient({
+      success: true,
+      data: {
+        videoUrl: 'blob:local-clip',
+        video: new Blob(),
+        duration: 4,
+        format: 'mp4',
+      },
+    });
+
+    const produced = await generateVideo(
+      client,
+      { provider: 'comfyui', apiKey: '', model: 'mm_sd_v15_v2.ckpt' },
+      { prompt: 'a wave', duration: 4, aspectRatio: '16:9' },
+    );
+
+    expect(calls.setCapabilityProvider[0].provider).toBe('comfyui');
+    expect(calls.setCapabilityProvider[0].config).toMatchObject({
+      apiKey: '',
+      model: 'mm_sd_v15_v2.ckpt',
+      // Empty means the provider's own local default, never the chat
+      // config's address.
+      apiUrl: '',
+    });
+    expect(produced).toEqual({
+      kind: 'video',
+      url: 'blob:local-clip',
+      blob: expect.any(Blob),
+    });
+  });
+
   it('registers the chosen provider before a model call', async () => {
     const { client, calls } = recordingClient({
       success: true,
@@ -246,6 +279,46 @@ describe('Media capabilities', () => {
     expect(request).toEqual({ prompt: 'a wave' });
     expect('duration' in request).toBe(false);
     expect('image' in request).toBe(false);
+  });
+
+  it('sends the local backend address the user typed', async () => {
+    const { client, calls } = recordingClient({
+      success: true,
+      data: {
+        videoUrl: 'blob:local-clip',
+        video: new Blob(),
+        duration: 4,
+        format: 'mp4',
+      },
+    });
+
+    await generateVideo(
+      client,
+      {
+        provider: 'comfyui',
+        apiKey: '',
+        model: '',
+        baseUrl: ' http://gpu-box:8188/ ',
+      },
+      { prompt: 'a wave', duration: 4 },
+    );
+
+    expect(calls.setCapabilityProvider[0].config).toMatchObject({
+      apiUrl: 'http://gpu-box:8188/',
+    });
+  });
+
+  it('keeps a stored base URL across a reload', () => {
+    const settings = normalizeMediaSettings({
+      'video-gen': {
+        provider: 'comfyui',
+        apiKey: '',
+        model: '',
+        baseUrl: 'http://127.0.0.1:8188',
+      },
+    });
+    expect(settings['video-gen'].baseUrl).toBe('http://127.0.0.1:8188');
+    expect(settings.inpaint.baseUrl).toBe('');
   });
 
   it('leaves optional fields out of a model request when unset', () => {

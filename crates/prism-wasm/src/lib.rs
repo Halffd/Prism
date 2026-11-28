@@ -636,6 +636,34 @@ pub fn media_comfyui_workflow(req_json: &str, checkpoint: &str) -> String {
     )
 }
 
+/// Build the ComfyUI video workflow: an AnimateDiff motion module over the
+/// checkpoint, sampled for `duration` frames and encoded to MP4 by
+/// VideoHelperSuite. `motion_model` is the filename discovered from
+/// `/object_info/ADE_AnimateDiffLoaderGen1`.
+#[wasm_bindgen]
+pub fn media_comfyui_video_workflow(
+    req_json: &str,
+    checkpoint: &str,
+    motion_model: &str,
+) -> String {
+    result_json(
+        &parse_media_request(req_json)
+            .map(|req| media::comfyui_animatediff_workflow(&req, checkpoint, motion_model)),
+    )
+}
+
+/// Pick one option out of a ComfyUI `/object_info/<node>` response: the
+/// wanted value when the install has it, otherwise the first one.
+#[wasm_bindgen]
+pub fn media_comfyui_pick_option(
+    body: &str,
+    node: &str,
+    input: &str,
+    wanted: &str,
+) -> String {
+    result_json(&media::comfyui_pick_option(body, node, input, Some(wanted)))
+}
+
 /// Render an image through the deterministic in-process preview engine.
 /// Returns a PNG `data:` URL so no host-side image encoding is needed.
 #[wasm_bindgen]

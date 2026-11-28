@@ -270,6 +270,20 @@ export function media_comfyui_image_from_history(body: string): string;
 export function media_comfyui_output_from_history(body: string): string;
 
 /**
+ * Pick one option out of a ComfyUI `/object_info/<node>` response: the
+ * wanted value when the install has it, otherwise the first one.
+ */
+export function media_comfyui_pick_option(body: string, node: string, input: string, wanted: string): string;
+
+/**
+ * Build the ComfyUI video workflow: an AnimateDiff motion module over the
+ * checkpoint, sampled for `duration` frames and encoded to MP4 by
+ * VideoHelperSuite. `motion_model` is the filename discovered from
+ * `/object_info/ADE_AnimateDiffLoaderGen1`.
+ */
+export function media_comfyui_video_workflow(req_json: string, checkpoint: string, motion_model: string): string;
+
+/**
  * Build a ComfyUI API-format workflow graph. `checkpoint` is the filename
  * discovered from `/object_info`; the core fills in every other node.
  */
