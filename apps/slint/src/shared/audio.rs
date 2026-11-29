@@ -139,12 +139,23 @@ pub fn capture_supported() -> bool {
     !cfg!(target_os = "android")
 }
 
+/// The platform handle an open capture holds.
+///
+/// Desktop: cpal's stream, which must stay alive for the callback to
+/// keep writing samples. Android: nothing — that build never opens a
+/// device (see [`start_recording`]), and this alias keeps one struct
+/// shape across hosts instead of two.
+#[cfg(not(target_os = "android"))]
+type CaptureStream = cpal::Stream;
+#[cfg(target_os = "android")]
+type CaptureStream = ();
+
 /// An open capture: the device stream plus the samples it writes.
 ///
 /// Held by the UI state while recording; `stop` closes the stream and
 /// returns the encoded WAV.
 pub struct MicRecording {
-    stream: cpal::Stream,
+    stream: CaptureStream,
     buffer: Arc<Mutex<Vec<f32>>>,
     from_hz: u32,
 }

@@ -71,6 +71,7 @@ out
 docs/plan
 # Rust
 apps/egui/target/
+apps/slint/target/
 
 # Rust workspace build dir
 /target/

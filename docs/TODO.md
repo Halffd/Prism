@@ -129,7 +129,7 @@ hardware modes, agent memories. See TUI.
 
 | Feature | Status | Notes |
 |---------|--------|-------|
-| Android | done | `cargo apk build --target aarch64-linux-android` produces signed APK at `target/debug/apk/prism-slint.apk` with `lib/arm64-v8a/libprism_slint.so` and `com.prism.slint.MainActivity`. Slint `backend-android-activity-06` feature, `#[no_mangle] fn android_main` in `apps/slint/src/lib.rs` calling `slint::android::init(app)` then `shared::run_ui()`. Single UI code path shared with desktop via `shared.rs`. |
+| Android | done | `cargo apk build --target aarch64-linux-android` produces signed APK at `target/debug/apk/prism-slint.apk` (verified end to end on this box: NDK 28.2.13676358, api 30, v1+v2+v3 signing, `lib/arm64-v8a/libprism_slint.so`; the composer's microphone answer is the Android one — cpal is not linked into the .so, confirmed by symbol check) with `lib/arm64-v8a/libprism_slint.so` and `com.prism.slint.MainActivity`. Slint `backend-android-activity-06` feature, `#[no_mangle] fn android_main` in `apps/slint/src/lib.rs` calling `slint::android::init(app)` then `shared::run_ui()`. Single UI code path shared with desktop via `shared.rs`. |
 | iOS | planned | Requires a Mac |
 
 Expo RN app `apps/Prism` deleted (plan item 7).
