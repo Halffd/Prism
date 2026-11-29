@@ -734,6 +734,18 @@ export component AppWindow inherits Window {
     in property <string> media-result-url;
     in property <bool> media-busy: false;
     in property <bool> media-pending: false;
+    // ---- reading an image: OCR / description ----
+    in property <[string]> vision-task-labels;
+    in-out property <int> vision-task-idx: 0;
+    in-out property <string> vision-image;
+    in-out property <string> vision-language;
+    in property <string> vision-status;
+    in-out property <string> vision-result;
+    in property <bool> vision-busy: false;
+    // ---- composer microphone ----
+    in property <string> mic-label: "Mic";
+    in property <bool> mic-enabled: true;
+    in property <string> mic-error;
 // ---- video studio (surface mode 3) ----
     in property <[StudioModel]> studio-models;
     in-out property <int> studio-model-idx: 0;
@@ -891,6 +903,11 @@ export component AppWindow inherits Window {
     callback media-provider-selected(int);
     callback media-generate();
     callback media-poll();
+    // ---- reading an image ----
+    callback vision-task-selected(int);
+    callback vision-run();
+    // ---- composer microphone ----
+    callback mic-toggle();
     // ---- studio ----
     callback studio-select-model(int);
     callback studio-quantity-step(int); // +1 / -1
@@ -1449,6 +1466,17 @@ export component AppWindow inherits Window {
             HorizontalLayout {
                 padding: 8px;
                 spacing: 8px;
+                Button {
+                    text: mic-label;
+                    enabled: mic-enabled;
+                    clicked => { mic-toggle(); }
+                }
+                if mic-error != "" : Text {
+                    text: mic-error;
+                    color: #b05c5c;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                }
                 Button {
                     text: "Send";
                     enabled: !streaming && input-text != "";
@@ -3686,12 +3714,64 @@ export component AppWindow inherits Window {
                             wrap: word-wrap;
                         }
                     }
-                    // audio / transcribe / OCR capabilities (not media requests)
+                    // ---- microphone (live capture, local Whisper) ----
+                    // Nothing leaves this machine until the user sends
+                    // the transcript: the button opens the input device,
+                    // a second press closes it and transcribes locally.
                     if mode-media : VerticalLayout {
                         spacing: 4px;
+                        Text { text: "Microphone"; color: #9fb0bd; font-weight: 700; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Button {
+                                text: mic-label;
+                                enabled: mic-enabled;
+                                clicked => { mic-toggle(); }
+                            }
+                            Text {
+                                text: mic-error != "" ? mic-error : "Records from the default input device, then transcribes with the local Whisper CLI.";
+                                color: mic-error != "" ? #b05c5c : #8b95a1;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+                        }
                         Text {
-                            text: "Audio / transcription / OCR use the dedicated capability services on the host.";
+                            text: "The transcript lands in the composer as text you can edit. Whisper CLI and model come from PRISM_WHISPER_CMD / PRISM_WHISPER_MODEL (defaults: whisper-cli, ggml-base.bin).";
                             color: #8b95a1;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                    }
+                    // ---- reading an image: OCR / description ----
+                    if mode-media : VerticalLayout {
+                        spacing: 4px;
+                        Text { text: "Read an image"; color: #9fb0bd; font-weight: 700; }
+                        Text { text: "Task"; color: #8b95a1; font-size: 12px; }
+                        ComboBox {
+                            model: vision-task-labels;
+                            current-index <=> vision-task-idx;
+                        }
+                        Text { text: "Image path or data URL"; color: #8b95a1; font-size: 12px; }
+                        LineEdit {
+                            text <=> vision-image;
+                            placeholder-text: "/path/to/screenshot.png";
+                        }
+                        Text { text: "Language (OCR only, optional)"; color: #8b95a1; font-size: 12px; }
+                        LineEdit { text <=> vision-language; placeholder-text: "en"; }
+                        Button {
+                            text: vision-busy ? "Working…" : "Read";
+                            enabled: !vision-busy;
+                            clicked => { vision-run(); }
+                        }
+                        if vision-status != "" : Text {
+                            text: vision-status;
+                            color: #8b95a1;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                        if vision-result != "" : Text {
+                            text: vision-result;
+                            color: #d7e1ea;
                             font-size: 11px;
                             wrap: word-wrap;
                         }

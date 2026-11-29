@@ -72,6 +72,8 @@ pub mod storage;
 pub mod subagents;
 pub mod sync;
 pub mod thinking;
+pub mod vision;
+pub mod whisper;
 pub mod toolgate;
 pub mod web;
 pub mod transport;

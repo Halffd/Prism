@@ -2,10 +2,12 @@
 
 slint::include_modules!();
 
+pub mod audio;
 pub mod graph;
 pub mod image;
 pub mod media;
 pub mod studio;
+pub mod vision;
 
 // Re-export all public types and functions from dependencies
 #[cfg(feature = "agent")]
@@ -193,6 +195,16 @@ pub struct State {
     pub queue_processing: bool,
     /// Media capability panel state.
     pub media: crate::shared::media::MediaState,
+    /// Composer microphone: which state the button is in.
+    pub mic: crate::shared::audio::MicState,
+    /// The open capture, while one exists.
+    pub mic_recording: Option<crate::shared::audio::MicRecording>,
+    /// Channel the transcription worker reports on.
+    pub mic_rx: Option<Receiver<Result<String, String>>>,
+    /// Last microphone/transcription error, shown beside the button.
+    pub mic_error: String,
+    /// Image-reading panel state (OCR and description).
+    pub vision: crate::shared::vision::VisionState,
     /// Video studio surface state (simulated renders + workspace grid).
     pub studio: crate::shared::studio::StudioState,
     /// Image studio surface state (native/A1111/ComfyUI generation).
@@ -265,6 +277,11 @@ impl State {
             prompt_queue: Vec::new(),
             queue_processing: false,
             media: crate::shared::media::MediaState::default(),
+            mic: crate::shared::audio::MicState::Idle,
+            mic_recording: None,
+            mic_rx: None,
+            mic_error: String::new(),
+            vision: crate::shared::vision::VisionState::default(),
             studio: crate::shared::studio::StudioState::default(),
             image: crate::shared::image::ImageState::default(),
             canvas: crate::shared::graph::CanvasState::default(),
@@ -2405,6 +2422,124 @@ pub fn drain_research(ui: &AppWindow, state: &Rc<RefCell<State>>) {
     state.borrow_mut().rx_research = keep;
 }
 
+/// The composer's microphone button.
+///
+/// This is the microphone path, and it is the only one: a user presses
+/// the button, the host opens the default input device, and a second
+/// press closes it and hands the recording to the local Whisper CLI.
+/// Nothing is sent anywhere until the user sends the transcript, and
+/// nothing here is an agent tool — the file-transcription tool in the
+/// core reads a file a caller names and needs no device at all.
+pub fn mic_toggle(ui: &AppWindow, state: &Rc<RefCell<State>>) {
+    let (current, has_recording) = {
+        let st = state.borrow();
+        (st.mic, st.mic_recording.is_some())
+    };
+    if !current.interactive() {
+        return;
+    }
+    // The state machine decides where a press leads; this handler only
+    // does the work that state requires.
+    let next = current.pressed();
+    match (next, current, has_recording) {
+        (crate::shared::audio::MicState::Recording, _, _) => {
+            // Opening a device: nothing may be sent yet, so the only
+            // side effect is the capture itself.
+            if !crate::shared::audio::capture_supported() {
+                set_mic_error(ui, state, "microphone capture is not available on this build");
+                return;
+            }
+            match crate::shared::audio::start_recording() {
+                Ok(recording) => {
+                    let mut st = state.borrow_mut();
+                    st.mic = next;
+                    st.mic_error = String::new();
+                    st.mic_recording = Some(recording);
+                    drop(st);
+                    paint_mic(ui, state);
+                }
+                Err(e) => set_mic_error(ui, state, &e),
+            }
+        }
+        (crate::shared::audio::MicState::Transcribing, crate::shared::audio::MicState::Recording, true) => {
+            let recording = state.borrow_mut().mic_recording.take();
+            let Some(recording) = recording else { return };
+            let wav = match recording.stop() {
+                Ok(wav) => wav,
+                Err(e) => {
+                    state.borrow_mut().mic = crate::shared::audio::MicState::Idle;
+                    set_mic_error(ui, state, &e);
+                    return;
+                }
+            };
+            {
+                let mut st = state.borrow_mut();
+                st.mic = next;
+                st.mic_error = String::new();
+            }
+            paint_mic(ui, state);
+            let (tx, rx) = mpsc::channel();
+            state.borrow_mut().mic_rx = Some(rx);
+            std::thread::spawn(move || {
+                let _ = tx.send(crate::shared::audio::transcribe_wav(&wav, None));
+            });
+        }
+        _ => {}
+    }
+}
+
+/// Drain the transcription worker once per timer tick.
+pub fn drain_mic(ui: &AppWindow, state: &Rc<RefCell<State>>) {
+    let rx = state.borrow_mut().mic_rx.take();
+    let Some(rx) = rx else { return };
+    match rx.try_recv() {
+        Ok(Ok(text)) => {
+            {
+                let mut st = state.borrow_mut();
+                st.mic = crate::shared::audio::MicState::Idle;
+                st.mic_error = String::new();
+                drop(st);
+            }
+            // The transcript is a draft: it lands in the composer, where
+            // the user reads it before anything is sent.
+            let existing = ui.get_input_text().to_string();
+            let merged = if existing.trim().is_empty() {
+                text.trim().to_string()
+            } else {
+                format!("{} {}", existing.trim_end(), text.trim())
+            };
+            ui.set_input_text(merged.into());
+            paint_mic(ui, state);
+        }
+        Ok(Err(e)) => {
+            state.borrow_mut().mic = crate::shared::audio::MicState::Idle;
+            set_mic_error(ui, state, &e);
+        }
+        Err(mpsc::TryRecvError::Empty) => {
+            state.borrow_mut().mic_rx = Some(rx);
+        }
+        Err(mpsc::TryRecvError::Disconnected) => {
+            state.borrow_mut().mic = crate::shared::audio::MicState::Idle;
+            set_mic_error(ui, state, "transcription stopped without an answer");
+        }
+    }
+}
+
+/// Paint the composer's mic row from state.
+fn paint_mic(ui: &AppWindow, state: &Rc<RefCell<State>>) {
+    let st = state.borrow();
+    ui.set_mic_label(st.mic.label().into());
+    ui.set_mic_enabled(st.mic.interactive());
+    ui.set_mic_error(st.mic_error.clone().into());
+}
+
+/// Show a microphone failure and park the button back at idle.
+fn set_mic_error(ui: &AppWindow, state: &Rc<RefCell<State>>, message: &str) {
+    state.borrow_mut().mic_error = message.to_string();
+    state.borrow_mut().mic = crate::shared::audio::MicState::Idle;
+    paint_mic(ui, state);
+}
+
 /// Drain every live agent/subagent channel once per timer tick. `Done`
 /// is handed to the `agent-done` callback (which renders the steps and
 /// appends the answer); `Notice` becomes a system line; a background
@@ -3885,6 +4020,16 @@ pub fn run_ui() {
             media::poll(&ui, &state_c);
         });
     }
+    // ---- composer microphone ----
+    {
+        let ui_w = ui.as_weak();
+        let state_c = state.clone();
+        ui.on_mic_toggle(move || {
+            let Some(ui) = ui_w.upgrade() else { return };
+            mic_toggle(&ui, &state_c);
+        });
+    }
+    vision::init(&ui, &state);
     // ---- studio callbacks ----
     {
         let ui_w = ui.as_weak();
@@ -4236,6 +4381,8 @@ pub fn run_ui() {
                 #[cfg(feature = "agent")]
                 drain_agent(&ui, &state_c, &lines_c);
                 drain_research(&ui, &state_c);
+                drain_mic(&ui, &state_c);
+                vision::pump(&ui, &state_c);
                 media::drain(&ui, &state_c);
                 studio::drain(&ui, &state_c);
                 studio::poll_narrow(&ui);
