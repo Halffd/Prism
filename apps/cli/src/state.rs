@@ -386,6 +386,13 @@ impl App {
             Event::Mouse(mouse) => self.handle_mouse(mouse),
             Event::Stream(ev) => self.handle_stream(ev, tx),
             Event::AgentDone(result) => self.handle_agent_done(result),
+            // A run's status: shown in the status bar and as a system
+            // line, so a blocked run is visible without watching a
+            // panel of steps.
+            Event::RunStatus(status) => {
+                self.status = format!("agent: {status}");
+                self.push_message("system", &format!("[agent] {status}"));
+            }
             Event::Notice(text) => self.push_message("system", &text),
             Event::Research { title, body } => {
                 if let Some(panel) = self.research_panel.as_mut() {

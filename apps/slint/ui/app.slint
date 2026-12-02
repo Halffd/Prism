@@ -49,6 +49,14 @@ export struct ProviderRow {
     label: string,
 }
 
+export struct RunRow {
+    id: string,
+    title: string,   // the task
+    status: string,  // "idle" | "working" | "blocked" | "done"
+    step: int,
+    detail: string,  // the blocked gate, or the answer/error when done
+}
+
 export struct PaletteRow {
     id: string,       // dispatch id ("chat.new") or "model:<id>"
     title: string,    // display text
@@ -644,6 +652,11 @@ export component AppWindow inherits Window {
     in property <bool> agent-busy;
     in property <string> agent-status;
     in property <[PaletteRow]> agent-steps;
+    // ---- the run list: which agent needs you ----
+    in property <[RunRow]> run-rows;
+    in property <string> run-blocked-tool;
+    in property <string> run-blocked-input;
+    in property <bool> run-blocked: false;
     // ---- daemon mode ----
     in property <[PaletteRow]> daemon-tasks;
     in-out property <string> daemon-name;
@@ -862,6 +875,8 @@ export component AppWindow inherits Window {
     callback gen-cap-selected(int); // generative capability index
     callback agent-strategy-selected(int);
     callback agent-run(string);       // instruction text
+    callback run-allow();
+    callback run-deny();
     callback daemon-add(string, string, string); // name, instruction, interval-seconds
     callback daemon-run(string);       // task id
     callback daemon-toggle(string);    // task id
@@ -3497,6 +3512,62 @@ export component AppWindow inherits Window {
                             color: #8b95a1;
                             font-size: 11px;
                             wrap: word-wrap;
+                        }
+                        // ---- the run list: working / blocked / done ----
+                        // A blocked row is not a slow row: the run is
+                        // holding a tool call until someone answers.
+                        if run-rows.length > 0 : VerticalLayout {
+                            spacing: 2px;
+                            for row in run-rows : Rectangle {
+                                height: 24px;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text {
+                                        text: row.status;
+                                        color: row.status == "blocked" ? #e0a45e : (row.status == "done" ? #7fa6a0 : #8b95a1);
+                                        font-size: 10px;
+                                        vertical-alignment: center;
+                                        min-width: 56px;
+                                    }
+                                    Text {
+                                        text: row.title;
+                                        color: #cfd8dc;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                    }
+                                    Text {
+                                        text: row.detail;
+                                        color: #66707a;
+                                        font-size: 10px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                    }
+                                }
+                            }
+                        }
+                        // ---- a gate a run is holding ----
+                        if run-blocked : VerticalLayout {
+                            spacing: 4px;
+                            Text {
+                                text: "Agent wants to run " + run-blocked-tool;
+                                color: #e0a45e;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                text: run-blocked-input;
+                                color: #8b95a1;
+                                font-size: 10px;
+                                wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Button { text: "Allow"; clicked => { run-allow(); } }
+                                Button { text: "Deny"; clicked => { run-deny(); } }
+                            }
                         }
                         for step in agent-steps : Rectangle {
                             height: 26px;

@@ -15,6 +15,10 @@ pub enum Event {
     Mouse(MouseEvent),
     Stream(StreamEvent),
     AgentDone(prism_core::agent::AgentResult),
+    /// A run's status changed: "working" | "blocked" | "done" | "failed".
+    /// Rendered as a one-line marker so a surface can show which agent
+    /// needs you without polling.
+    RunStatus(String),
     /// Out-of-band system line from a background job (/mcp probe, MCP
     /// connect failures, subagent bookkeeping).
     Notice(String),

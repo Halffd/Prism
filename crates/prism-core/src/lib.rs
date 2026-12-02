@@ -63,6 +63,7 @@ pub mod prompt_history;
 pub mod prompt_picker;
 pub mod providers;
 pub mod rag;
+pub mod runs;
 pub mod sandbox;
 pub mod search;
 pub mod session;

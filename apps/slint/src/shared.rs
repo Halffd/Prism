@@ -28,6 +28,7 @@ pub use prism_core::settings::{Connection, Settings};
 pub use prism_core::workspace::Workspace;
 pub use prism_core::{host, thinking};
 pub use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+
 pub use std::cell::RefCell;
 pub use std::rc::Rc;
 pub use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -83,6 +84,30 @@ pub enum AgentEvent {
         task: String,
         result: String,
     },
+}
+
+/// The panel's strategy index as the core's strategy.
+pub fn agent_strategy(idx: i32) -> prism_core::agent::AgentStrategy {
+    if idx == 1 {
+        prism_core::agent::AgentStrategy::PlanAndExecute
+    } else {
+        prism_core::agent::AgentStrategy::React
+    }
+}
+
+/// One tool call a run is holding until the surface answers.
+///
+/// The run's thread blocks on the reply, so the gate is a real
+/// conversation rather than a timeout: the run sits in `blocked` until
+/// someone presses Allow or Deny, and the tracker shows exactly that.
+#[derive(Debug, Clone)]
+pub struct PendingAsk {
+    /// The tool the gate is holding.
+    pub tool: String,
+    /// The argument it would run with.
+    pub input: String,
+    /// Where the answer goes.
+    pub reply: std::sync::mpsc::Sender<bool>,
 }
 
 /// One finished research job (web, deep search, ensemble). Formatted by
@@ -159,6 +184,20 @@ pub struct State {
     /// Receivers for research jobs, drained by the timer pump.
     pub rx_research: Vec<Receiver<ResearchResult>>,
 
+    /// Every run this window knows about, in start order. The core's
+    /// tracker owns the rules; this is the list the panel renders.
+    pub runs: std::sync::Arc<prism_core::runs::RunTracker>,
+    /// The gate a run is holding right now, if any.
+    pub pending_ask: Option<PendingAsk>,
+    /// Channel the worker threads send their gate questions on.
+    pub ask_rx: std::sync::mpsc::Receiver<PendingAsk>,
+    /// The sending half, cloned into each worker thread. Read only by
+    /// the agent-gated runner, so it is dead weight without it.
+    #[cfg(feature = "agent")]
+    pub ask_tx: std::sync::mpsc::Sender<PendingAsk>,
+    /// Run ids, handed out in order (agent feature only, same reason).
+    #[cfg(feature = "agent")]
+    pub run_seq: usize,
     /// Receivers for agent/subagent jobs, drained by the timer pump
     /// (`drain_agent`); Slint handles are not `Send`, so worker threads
     /// report back through channels instead of upgrading a weak handle
@@ -242,6 +281,7 @@ pub struct State {
 impl State {
     pub fn new() -> Self {
         let settings = host::load_settings();
+        let (ask_tx, ask_rx) = mpsc::channel::<PendingAsk>();
         let gpu_idx = GPU_LAYER_CYCLE
             .iter()
             .position(|g| *g == settings.hardware.gpu_layers_override)
@@ -273,6 +313,17 @@ impl State {
             session: Session::new(Mode::default(), &available_tool_names()),
             daemon_tasks: Vec::new(),
             agent_busy: false,
+            runs: std::sync::Arc::new(prism_core::runs::RunTracker::new()),
+            pending_ask: None,
+            // Every run this process starts shares one ask channel: a
+            // second run's gate queues behind the first, and the panel
+            // shows one question at a time rather than inventing a
+            // modal stack Slint has no room for.
+            ask_rx,
+            #[cfg(feature = "agent")]
+            ask_tx,
+            #[cfg(feature = "agent")]
+            run_seq: 0,
             last_random: None,
             prompt_queue: Vec::new(),
             queue_processing: false,
@@ -450,7 +501,10 @@ pub fn load_sandbox_policy(source: &str) -> Result<prism_core::sandbox::Resolved
 #[cfg(feature = "agent")]
 mod agent_integration {
     use super::*;
-    use prism_core::agent::{run_agent, AgentResult, CalculatorTool, StepMessage, ToolRegistry};
+    use prism_core::agent::{
+        run_with_strategy_observed, AgentResult, AgentStrategy, CalculatorTool, StepMessage,
+        ToolRegistry,
+    };
     use prism_core::subagents::SubagentRegistry;
     use prism_core::transport::{ReqwestTransport, Transport as _};
     use std::sync::Arc;
@@ -602,6 +656,7 @@ mod agent_integration {
         state: &Rc<RefCell<State>>,
         lines_model: &Rc<VecModel<ChatLine>>,
         task: &str,
+        strategy: prism_core::agent::AgentStrategy,
     ) {
         if state.borrow().streaming {
             push_system(
@@ -672,6 +727,16 @@ mod agent_integration {
         // thread).
         let (atx, arx) = std::sync::mpsc::channel::<AgentEvent>();
         state.borrow_mut().rx_agent.push(arx);
+        // One id per run, and the tracker that records its status.
+        let (run_id, runs, ask_tx) = {
+            let mut st = state.borrow_mut();
+            st.run_seq += 1;
+            (
+                format!("run-{}", st.run_seq),
+                st.runs.clone(),
+                st.ask_tx.clone(),
+            )
+        };
 
         std::thread::spawn(move || {
             let reg = build_registry(&workspace_root, &sandbox);
@@ -705,10 +770,38 @@ mod agent_integration {
             };
 
             let task = task;
+            // The gate is a conversation: the worker parks the run here
+            // until the surface answers, so the tracker's Blocked state
+            // is a real wait rather than a label. A surface that never
+            // answers (or a headless one) times the run out to Deny.
+            let ask_tx = ask_tx.clone();
+            let ask = move |tool: &str, input: &str| -> bool {
+                let (reply_tx, reply_rx) = std::sync::mpsc::channel::<bool>();
+                let question = PendingAsk {
+                    tool: tool.to_string(),
+                    input: input.to_string(),
+                    reply: reply_tx,
+                };
+                if ask_tx.send(question).is_err() {
+                    return false;
+                }
+                reply_rx
+                    .recv_timeout(std::time::Duration::from_secs(120))
+                    .unwrap_or(false)
+            };
             let result: AgentResult = {
                 let mut step_fn =
                     |system: &str, hist: &[StepMessage]| step_impl.complete(system, hist);
-                run_agent(&task, &mut step_fn, &reg, 12, &|_, _| false)
+                run_with_strategy_observed(
+                    &task,
+                    &mut step_fn,
+                    &reg,
+                    12,
+                    &ask,
+                    strategy,
+                    &run_id,
+                    runs.as_ref(),
+                )
             };
 
             let result_json =
@@ -1001,6 +1094,7 @@ pub fn run_agent_from_palette(
     _state: &Rc<RefCell<State>>,
     _lines_model: &Rc<VecModel<ChatLine>>,
     _task: &str,
+    _strategy: prism_core::agent::AgentStrategy,
 ) {
     eprintln!("agent feature not enabled");
 }
@@ -1871,10 +1965,17 @@ pub fn palette_execute(
         "view.scroll_end" => ui.invoke_scroll_to_end(),
         "agent.run" => {
             let task = state.borrow().settings.system_prompt.clone();
+            let strategy = agent_strategy(ui.get_agent_strategy_idx());
             #[cfg(feature = "agent")]
-            crate::shared::agent_integration::run_agent_from_palette(ui, state, lines_model, &task);
+            crate::shared::agent_integration::run_agent_from_palette(
+                ui,
+                state,
+                lines_model,
+                &task,
+                strategy,
+            );
             #[cfg(not(feature = "agent"))]
-            run_agent_from_palette(ui, state, lines_model, &task);
+            run_agent_from_palette(ui, state, lines_model, &task, strategy);
         }
         // Palette command: probe the host and report how the agent's
         // sandbox would be planned (preflight, policy from
@@ -2488,6 +2589,72 @@ pub fn mic_toggle(ui: &AppWindow, state: &Rc<RefCell<State>>) {
     }
 }
 
+/// Paint the run list from the tracker.
+///
+/// The tracker owns the rules; this only turns its records into rows.
+/// A blocked row keeps the gate it is holding so the panel can show the
+/// question without asking the core again.
+pub fn paint_runs(ui: &AppWindow, state: &Rc<RefCell<State>>) {
+    let rows = {
+        let st = state.borrow();
+        st.runs
+            .list()
+            .into_iter()
+            .map(|record| RunRow {
+                id: record.id.into(),
+                title: record.task.into(),
+                status: record.status.label().into(),
+                step: record.step as i32,
+                detail: record
+                    .blocked_on
+                    .map(|gate| format!("{} {}", gate.tool, gate.input))
+                    .or(record.detail)
+                    .unwrap_or_default()
+                    .into(),
+            })
+            .collect::<Vec<_>>()
+    };
+    ui.set_run_rows(slint::ModelRc::new(Rc::new(VecModel::from(rows))));
+}
+
+/// Take the oldest gate a worker is holding, and show it.
+///
+/// One question at a time: a second run's gate waits in the channel
+/// until the first is answered, which is honest — the panel shows one
+/// decision, and the queue is visible as the runs behind it.
+pub fn drain_ask(ui: &AppWindow, state: &Rc<RefCell<State>>) {
+    let question = {
+        let mut st = state.borrow_mut();
+        if st.pending_ask.is_some() {
+            return;
+        }
+        match st.ask_rx.try_recv() {
+            Ok(ask) => {
+                st.pending_ask = Some(ask);
+                st.pending_ask.clone()
+            }
+            Err(_) => None,
+        }
+    };
+    let Some(question) = question else { return };
+    let (tool, input) = (question.tool.clone(), question.input.clone());
+    ui.set_run_blocked_tool(tool.into());
+    ui.set_run_blocked_input(input.into());
+    ui.set_run_blocked(true);
+}
+
+/// Answer the gate the panel is showing.
+pub fn answer_ask(ui: &AppWindow, state: &Rc<RefCell<State>>, granted: bool) {
+    let question = state.borrow_mut().pending_ask.take();
+    let Some(question) = question else { return };
+    let _ = question.reply.send(granted);
+    ui.set_run_blocked(false);
+    ui.set_run_blocked_tool(SharedString::new());
+    ui.set_run_blocked_input(SharedString::new());
+    // The run resumes, so the row leaves Blocked on the next tick.
+    paint_runs(ui, state);
+}
+
 /// Drain the transcription worker once per timer tick.
 pub fn drain_mic(ui: &AppWindow, state: &Rc<RefCell<State>>) {
     let rx = state.borrow_mut().mic_rx.take();
@@ -2967,12 +3134,13 @@ pub fn run_ui() {
                     return;
                 }
                 push_system(&ui, &state_c, &lines_c, format!("[agent task] {text}"));
+                let strategy = agent_strategy(ui.get_agent_strategy_idx());
                 #[cfg(feature = "agent")]
                 crate::shared::agent_integration::run_agent_from_palette(
-                    &ui, &state_c, &lines_c, &text,
+                    &ui, &state_c, &lines_c, &text, strategy,
                 );
                 #[cfg(not(feature = "agent"))]
-                run_agent_from_palette(&ui, &state_c, &lines_c, &text);
+                run_agent_from_palette(&ui, &state_c, &lines_c, &text, strategy);
                 return;
             }
             send(&ui, &state_c, &lines_c, text);
@@ -3197,8 +3365,8 @@ pub fn run_ui() {
             };
             state_c.borrow_mut().agent_busy = true;
             ui.set_agent_busy(true);
-            let strategy = ui.get_agent_strategy_idx();
-            let strategy_label = if strategy == 1 {
+            let strategy_idx = ui.get_agent_strategy_idx();
+            let strategy_label = if strategy_idx == 1 {
                 "plan-and-execute"
             } else {
                 "react"
@@ -4020,6 +4188,23 @@ pub fn run_ui() {
             media::poll(&ui, &state_c);
         });
     }
+    // ---- the run list and its gate ----
+    {
+        let ui_w = ui.as_weak();
+        let state_c = state.clone();
+        ui.on_run_allow(move || {
+            let Some(ui) = ui_w.upgrade() else { return };
+            answer_ask(&ui, &state_c, true);
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        let state_c = state.clone();
+        ui.on_run_deny(move || {
+            let Some(ui) = ui_w.upgrade() else { return };
+            answer_ask(&ui, &state_c, false);
+        });
+    }
     // ---- composer microphone ----
     {
         let ui_w = ui.as_weak();
@@ -4383,6 +4568,8 @@ pub fn run_ui() {
                 drain_research(&ui, &state_c);
                 drain_mic(&ui, &state_c);
                 vision::pump(&ui, &state_c);
+                paint_runs(&ui, &state_c);
+                drain_ask(&ui, &state_c);
                 media::drain(&ui, &state_c);
                 studio::drain(&ui, &state_c);
                 studio::poll_narrow(&ui);

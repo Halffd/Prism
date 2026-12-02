@@ -300,6 +300,7 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
     while let Ok(ev) = rx.recv_timeout(Duration::from_secs(600)) {
         match ev {
             Event::Notice(n) => eprintln!("{n}"),
+            Event::RunStatus(status) => eprintln!("agent: {status}"),
             Event::AgentDone(r) => {
                 result = Some(r);
                 break;

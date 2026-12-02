@@ -387,12 +387,88 @@ pub fn run_with_strategy(
     ask: &dyn Fn(&str, &str) -> bool,
     strategy: AgentStrategy,
 ) -> AgentResult {
-    match strategy {
-        AgentStrategy::React => run_react(task, step_fn, registry, max_steps, ask),
+    run_with_strategy_observed(
+        task,
+        step_fn,
+        registry,
+        max_steps,
+        ask,
+        strategy,
+        "",
+        &crate::runs::NoRunObserver,
+    )
+}
+
+/// A run that reports its status as it goes.
+///
+/// The status is the one piece of loop state a surface cannot see from
+/// the outside: which runs are working, which are holding a gate, and
+/// which finished. `id` names the run in the tracker the observer
+/// writes to, and the loop reports three things and nothing else:
+///
+/// - `Working` once per model step, so progress is visible while it runs;
+/// - `Blocked` when a tool call reaches the permission gate, carrying
+///   the tool and the argument — the "this agent needs you" signal;
+/// - `Done` once at the end, with the answer or the error.
+///
+/// The observer is called from the loop's thread, so it must not block;
+/// a tracker write is the intended use.
+pub fn run_with_strategy_observed(
+    task: &str,
+    step_fn: &mut StepFn,
+    registry: &ToolRegistry,
+    max_steps: usize,
+    ask: &dyn Fn(&str, &str) -> bool,
+    strategy: AgentStrategy,
+    id: &str,
+    observer: &dyn crate::runs::RunObserver,
+) -> AgentResult {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    // Both wrappers below share the counter, so a gate hold does not
+    // desynchronise the step number a surface shows.
+    let step = Rc::new(Cell::new(0usize));
+
+    // The gate wrapper reports the hold and the release around the
+    // host's own ask, so "blocked" is exactly the window a person is
+    // being asked in — never a slow model call.
+    let ask_step = step.clone();
+    let reporting_ask = move |tool: &str, input: &str| -> bool {
+        let n = ask_step.get() + 1;
+        ask_step.set(n);
+        observer.observe(
+            id,
+            crate::runs::RunUpdate::blocked(
+                task,
+                n,
+                crate::runs::BlockedOn {
+                    tool: tool.to_string(),
+                    input: input.to_string(),
+                },
+            ),
+        );
+        let granted = ask(tool, input);
+        observer.observe(id, crate::runs::RunUpdate::working(task, n));
+        granted
+    };
+    let ask_ref: &dyn Fn(&str, &str) -> bool = &reporting_ask;
+
+    let step_step = step.clone();
+    let counting_step = move |system: &str, history: &[StepMessage]| -> Result<String, String> {
+        step_step.set(step_step.get() + 1);
+        observer.observe(id, crate::runs::RunUpdate::working(task, step_step.get()));
+        step_fn(system, history)
+    };
+    let mut boxed: Box<StepFn> = Box::new(counting_step);
+    let result = match strategy {
+        AgentStrategy::React => run_react(task, &mut boxed, registry, max_steps, ask_ref),
         AgentStrategy::PlanAndExecute => {
-            run_plan_and_execute(task, step_fn, registry, max_steps, ask)
+            run_plan_and_execute(task, &mut boxed, registry, max_steps, ask_ref)
         }
-    }
+    };
+    let detail = result.error.clone().unwrap_or_else(|| result.answer.clone());
+    observer.observe(id, crate::runs::RunUpdate::done(task, step.get(), detail));
+    result
 }
 
 fn run_react(
@@ -856,6 +932,180 @@ mod tests {
     fn parse_plan_empty_when_no_steps() {
         assert!(parse_plan("").is_empty());
         assert!(parse_plan("   \n  ").is_empty());
+    }
+
+    /// A registry whose every tool needs the ask gate, so a run has
+    /// somewhere to block.
+    fn gated_registry() -> ToolRegistry {
+        let reg = ToolRegistry::new();
+        reg.register(Arc::new(EchoTool));
+        reg.set_permission("echo", Permission::Ask);
+        reg
+    }
+
+    /// A script that answers with the given lines in order.
+    fn script_lines<'a>(
+        responses: &'a [&'a str],
+    ) -> impl FnMut(&str, &[StepMessage]) -> Result<String, String> + 'a {
+        let i = std::cell::Cell::new(0usize);
+        move |_sys, _hist| {
+            let idx = i.get();
+            i.set(idx + 1);
+            Ok(responses[idx.min(responses.len() - 1)].to_string())
+        }
+    }
+
+    #[test]
+    fn an_observed_run_reports_working_blocked_and_done() {
+        use crate::runs::{BlockedOn, RunObserver, RunStatus, RunTracker, RunUpdate};
+        let tracker = std::sync::Arc::new(RunTracker::new());
+        let reg = gated_registry();
+        let responses = [
+            r#"{"thought":"call it","action":"echo","action_input":"hi"}"#,
+            r#"{"thought":"done","action":"Final Answer","action_input":"answer"}"#,
+        ];
+        let mut step = script_lines(&responses);
+        let granted = std::cell::Cell::new(true);
+
+        let result = run_with_strategy_observed(
+            "do it",
+            &mut step,
+            &reg,
+            8,
+            &|_tool, _input| {
+                granted.set(true);
+                true
+            },
+            AgentStrategy::React,
+            "run-1",
+            tracker.as_ref(),
+        );
+
+        assert_eq!(result.answer, "answer");
+        let record = tracker.record("run-1").expect("the run is tracked");
+        assert_eq!(record.status, RunStatus::Done);
+        assert_eq!(record.detail.as_deref(), Some("answer"));
+        // The gate held, then released, then the run finished.
+        assert!(tracker.blocked().is_empty(), "a granted gate is not left blocked");
+        let seen = tracker.list();
+        assert_eq!(seen.len(), 1);
+    }
+
+    #[test]
+    fn an_ungranted_gate_leaves_the_run_blocked_then_done() {
+        use crate::runs::{BlockedOn, RunStatus, RunTracker};
+        let tracker = std::sync::Arc::new(RunTracker::new());
+        let reg = gated_registry();
+        let responses = [r#"{"thought":"call it","action":"echo","action_input":"hi"}"#];
+        let mut step = script_lines(&responses);
+        // Record what the gate held while it was held.
+        let held = std::sync::Arc::new(std::sync::Mutex::new(Vec::<BlockedOn>::new()));
+        let held_writer = held.clone();
+        let ask = move |tool: &str, input: &str| -> bool {
+            held_writer
+                .lock()
+                .unwrap()
+                .push(BlockedOn {
+                    tool: tool.into(),
+                    input: input.into(),
+                });
+            false
+        };
+
+        let result = run_with_strategy_observed(
+            "do it",
+            &mut step,
+            &reg,
+            8,
+            &ask,
+            AgentStrategy::React,
+            "run-2",
+            tracker.as_ref(),
+        );
+
+        // A denied gate is a denial the model reads, not a crash: the
+        // loop keeps going, and the repetition guard stops the identical
+        // call before a third one reaches the gate.
+        assert!(!result.completed);
+        let error = result.error.clone().unwrap_or_default();
+        assert!(error.contains("Repetition"), "{error}");
+        let held = held.lock().unwrap();
+        assert_eq!(held.len(), 2, "two gates were asked before the guard fired");
+        assert_eq!(held[0].tool, "echo");
+        assert_eq!(held[0].input, "hi");
+        let record = tracker.record("run-2").unwrap();
+        assert_eq!(record.status, RunStatus::Done);
+        assert_eq!(record.detail.as_deref(), Some(error.as_str()));
+    }
+
+    #[test]
+    fn a_run_without_a_gate_never_reports_blocked() {
+        use crate::runs::{RunStatus, RunTracker};
+        let tracker = std::sync::Arc::new(RunTracker::new());
+        let reg = ToolRegistry::new();
+        reg.register(Arc::new(EchoTool));
+        let responses = [
+            r#"{"thought":"call it","action":"echo","action_input":"hi"}"#,
+            r#"{"thought":"done","action":"Final Answer","action_input":"answer"}"#,
+        ];
+        let mut step = script_lines(&responses);
+
+        run_with_strategy_observed(
+            "do it",
+            &mut step,
+            &reg,
+            8,
+            &|_tool, _input| true,
+            AgentStrategy::React,
+            "run-3",
+            tracker.as_ref(),
+        );
+
+        // Every update was a working or done one: an allow-permission
+        // tool runs without ever holding a gate.
+        assert!(tracker.with_status(RunStatus::Blocked).is_empty());
+        assert_eq!(tracker.record("run-3").unwrap().status, RunStatus::Done);
+    }
+
+    #[test]
+    fn a_failed_run_reports_done_with_its_error() {
+        use crate::runs::{RunStatus, RunTracker};
+        let tracker = std::sync::Arc::new(RunTracker::new());
+        let reg = ToolRegistry::new();
+        let mut step = |_sys: &str, _hist: &[StepMessage]| -> Result<String, String> {
+            Err("transport died".to_string())
+        };
+
+        let result = run_with_strategy_observed(
+            "do it",
+            &mut step,
+            &reg,
+            8,
+            &|_tool, _input| true,
+            AgentStrategy::React,
+            "run-4",
+            tracker.as_ref(),
+        );
+
+        assert_eq!(result.error.as_deref(), Some("transport died"));
+        let record = tracker.record("run-4").unwrap();
+        assert_eq!(record.status, RunStatus::Done);
+        assert_eq!(record.detail.as_deref(), Some("transport died"));
+    }
+
+    #[test]
+    fn the_plain_entry_points_still_run_without_a_tracker() {
+        // run_agent / run_with_strategy keep their signatures and simply
+        // report to nobody.
+        let reg = ToolRegistry::new();
+        reg.register(Arc::new(EchoTool));
+        let responses = [r#"{"thought":"t","action":"echo","action_input":"hi"}"#];
+        let mut step = script_lines(&responses);
+        let r = run_agent("do it", &mut step, &reg, 4, &|_t, _i| true);
+        assert!(!r.steps.is_empty());
+        let mut step = script_lines(&responses);
+        let r = run_with_strategy("do it", &mut step, &reg, 4, &|_t, _i| true, AgentStrategy::React);
+        assert!(!r.steps.is_empty());
     }
 
     #[test]

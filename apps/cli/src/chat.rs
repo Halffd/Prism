@@ -158,7 +158,10 @@ pub fn effective_model(settings: &Settings) -> String {
 /// via their own StepFn — loop semantics live in the core only.
 pub mod agent_job {
     use super::*;
-    use prism_core::agent::{run_agent, AgentResult, CalculatorTool, StepMessage, ToolRegistry};
+    use prism_core::agent::{
+        run_agent, run_with_strategy_observed, AgentResult, CalculatorTool, StepMessage,
+        ToolRegistry,
+    };
     use prism_core::native_tools::{self};
     use prism_core::sandbox::{resolve_policy, ResolvedSandbox, SandboxPolicy};
     use prism_core::subagents::SubagentRegistry;
@@ -274,7 +277,27 @@ pub mod agent_job {
             let result: AgentResult = {
                 let mut step_fn =
                     |system: &str, hist: &[StepMessage]| step_impl.complete(system, hist);
-                run_agent(&task, &mut step_fn, &registry, 12, &|_, _| false)
+                // Status through the run tracker: every step is Working,
+                // a gate is Blocked (headless runs deny, so the hold is
+                // brief), and the run reports Done with its answer.
+                let runs = std::sync::Arc::new(prism_core::runs::RunTracker::new());
+                let _ = tx.send(Event::RunStatus("working".into()));
+                let result = run_with_strategy_observed(
+                    &task,
+                    &mut step_fn,
+                    &registry,
+                    12,
+                    &|_, _| false,
+                    prism_core::agent::AgentStrategy::React,
+                    "foreground",
+                    runs.as_ref(),
+                );
+                let row = runs.record("foreground");
+                let _ = tx.send(Event::RunStatus(match row {
+                    Some(row) if row.status == prism_core::runs::RunStatus::Done => "done".into(),
+                    _ => "failed".into(),
+                }));
+                result
             };
 
             let _ = tx.send(Event::AgentDone(result));

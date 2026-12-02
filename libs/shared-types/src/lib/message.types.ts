@@ -541,6 +541,8 @@ export interface AgentRequest {
   toolPermissions?: Record<string, ToolPermission>;
   /** Called when a tool with 'ask' permission is about to run. */
   onToolPermissionAsk?: (toolName: string, input: string) => Promise<boolean>;
+  /** Name the run carries in a status list. Generated when unset. */
+  runId?: string;
 }
 
 export interface AgentTool {

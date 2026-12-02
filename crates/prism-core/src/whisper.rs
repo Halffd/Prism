@@ -126,8 +126,25 @@ pub fn transcribe_file(audio: &Path, language: Option<&str>) -> Result<String, S
 mod tests {
     use super::*;
 
+    /// A scratch directory for the CLI stub tests.
+    ///
+    /// The crate's `target/` comes first: it is gitignored and writable
+    /// even where the system temp dir is a full tmpfs, which otherwise
+    /// fails these tests with a confusing "no space left on device".
+    fn scratch_base() -> std::path::PathBuf {
+        let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-tmp");
+        if std::fs::create_dir_all(&target).is_ok() {
+            let probe = target.join(".probe");
+            if std::fs::write(&probe, b"ok").is_ok() {
+                let _ = std::fs::remove_file(&probe);
+                return target;
+            }
+        }
+        std::env::temp_dir()
+    }
+
     fn tmp(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = scratch_base().join(format!(
             "prism-whisper-{tag}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()

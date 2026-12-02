@@ -34,6 +34,27 @@ import {
 } from '@prism/llm';
 import { evaluateInSandbox } from './sandbox';
 import { loadToolGate } from './toolgate';
+import {
+  noRunObserver,
+  type BlockedOn,
+  type RunObserver,
+  type RunUpdate,
+} from './runs';
+
+export {
+  noRunObserver,
+  RunTracker,
+  TrackerObserver,
+  ListenerObserver,
+  transitionAllowed,
+} from './runs';
+export type {
+  BlockedOn,
+  RunObserver,
+  RunRecord,
+  RunStatus,
+  RunUpdate,
+} from './runs';
 
 export interface AgentService {
   readonly provider: string;
@@ -320,6 +341,8 @@ export class PermissionAwareToolExecutor implements ToolExecutor {
   >;
   private defaultPermission: import('@prism/shared-types').ToolPermission;
   private askHandler?: (toolName: string, input: string) => Promise<boolean>;
+  /** Where a held gate is reported. Set by the loop that owns the run. */
+  private runStatus?: { id: string; task: string; observer?: RunObserver };
 
   constructor(options: {
     inner: ToolExecutor;
@@ -333,6 +356,12 @@ export class PermissionAwareToolExecutor implements ToolExecutor {
     this.askHandler = options.onAsk;
   }
 
+  /** Point this executor at the run it belongs to. The loop does this
+   *  before the first step; an executor nobody points at stays silent. */
+  setRunStatus(runStatus: { id: string; task: string; observer?: RunObserver }): void {
+    this.runStatus = runStatus;
+  }
+
   async execute(toolName: string, input: string): Promise<string> {
     const level = this.permissions[toolName] ?? this.defaultPermission;
 
@@ -341,12 +370,29 @@ export class PermissionAwareToolExecutor implements ToolExecutor {
     }
 
     if (level === 'ask') {
+      // A gate is a hold: report it before asking so a status list shows
+      // the run as blocked for exactly as long as the surface takes to
+      // answer, then report the resume.
+      if (this.runStatus) {
+        this.runStatus.observer?.observe(
+          this.runStatus.id,
+          blockedUpdate(this.runStatus.task, toolName, input),
+        );
+      }
       if (this.askHandler) {
         const granted = await this.askHandler(toolName, input);
+        this.runStatus?.observer?.observe(
+          this.runStatus.id,
+          workingUpdate(this.runStatus.task),
+        );
         if (!granted) {
           return `[${toolName}] Permission denied by user. Continue without it.`;
         }
       } else {
+        this.runStatus?.observer?.observe(
+          this.runStatus.id,
+          workingUpdate(this.runStatus.task),
+        );
         // No handler available (non-interactive runs): deny by default.
         return `[${toolName}] Permission required (no prompt available). Continue without it.`;
       }
@@ -454,6 +500,8 @@ export interface AgentRunConfig {
   defaultPermission?: import('@prism/shared-types').ToolPermission;
   /** Ask handler for 'ask'-level tools in non-interactive services. */
   onToolPermissionAsk?: (toolName: string, input: string) => Promise<boolean>;
+  /** Where run status goes. Without one the loop reports to nobody. */
+  runObserver?: RunObserver;
 }
 
 export class ReActAgentService implements AgentService {
@@ -469,6 +517,10 @@ export class ReActAgentService implements AgentService {
   }
 
   async run(request: AgentRequest): Promise<Result<AgentResult>> {
+    // Declared outside the try: the catch reports Done too, and a
+    // catch block cannot see what the try declared.
+    const observer = this.config.runObserver ?? noRunObserver;
+    const runId = request.runId ?? `run-${Math.random().toString(36).slice(2, 8)}`;
     try {
       const strategy = this.config.strategy ?? 'react';
       const systemPrompt = composeAgentPersona(
@@ -492,17 +544,23 @@ export class ReActAgentService implements AgentService {
         ...(this.config.permissions ?? {}),
         ...(request.toolPermissions ?? {}),
       };
+      const runStatus = {
+        id: runId,
+        task: request.task,
+        observer,
+      };
+      const permissionExecutor = new PermissionAwareToolExecutor({
+        inner: baseExecutor,
+        permissions,
+        defaultPermission: this.config.defaultPermission,
+        onAsk: request.onToolPermissionAsk ?? this.config.onToolPermissionAsk,
+      });
+      permissionExecutor.setRunStatus(runStatus);
       const executor =
         Object.keys(permissions).length > 0 ||
         this.config.defaultPermission !== undefined ||
         request.toolPermissions !== undefined
-          ? new PermissionAwareToolExecutor({
-              inner: baseExecutor,
-              permissions,
-              defaultPermission: this.config.defaultPermission,
-              onAsk:
-                request.onToolPermissionAsk ?? this.config.onToolPermissionAsk,
-            })
+          ? permissionExecutor
           : baseExecutor;
       const steps: AgentStep[] = [];
       const history: string[] = [];
@@ -520,6 +578,7 @@ export class ReActAgentService implements AgentService {
       let totalTokens = 0;
 
       for (let step = 0; step < maxSteps; step++) {
+        observer.observe(runId, workingUpdate(request.task, step + 1));
         let prompt: string;
         if (history.length > 0) {
           prompt = `${systemPrompt.replace(
@@ -582,6 +641,11 @@ export class ReActAgentService implements AgentService {
 
         if (action === 'Final Answer') {
           steps.push({ thought, action, observation: actionInput });
+          observer.observe(runId, {
+            status: 'done',
+            task: request.task,
+            detail: actionInput,
+          });
           return {
             ok: true,
             value: {
@@ -630,15 +694,21 @@ export class ReActAgentService implements AgentService {
         currentInput = observation;
       }
 
-      return {
-        ok: false,
-        error: 'Agent exceeded maximum steps without reaching a final answer',
-      };
+      const error = 'Agent exceeded maximum steps without reaching a final answer';
+      observer.observe(runId, {
+        status: 'done',
+        task: request.task,
+        detail: error,
+      });
+      return { ok: false, error };
     } catch (err) {
-      return {
-        ok: false,
-        error: err instanceof Error ? err.message : 'Unknown agent error',
-      };
+      const error = err instanceof Error ? err.message : 'Unknown agent error';
+      observer.observe(runId, {
+        status: 'done',
+        task: request.task,
+        detail: error,
+      });
+      return { ok: false, error };
     }
   }
 }
@@ -742,3 +812,17 @@ export const PerplexityAgentService = createAgentClass(
   'perplexity',
   PerplexityLLMService,
 );
+
+/** A working update: the run is busy, nothing is waiting on a person. */
+function workingUpdate(task: string, step?: number): RunUpdate {
+  return { status: 'working', task, ...(step === undefined ? {} : { step }) };
+}
+
+/** A blocked update: one gate is holding one tool call. */
+function blockedUpdate(task: string, tool: string, input: string): RunUpdate {
+  return {
+    status: 'blocked',
+    task,
+    blockedOn: { tool, input } satisfies BlockedOn,
+  };
+}
