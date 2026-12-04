@@ -24,6 +24,7 @@ import { SearchPanel } from './SearchPanel';
 import {
   addTag,
   contextItemsFromMessages,
+  estimateTokens,
   forkMessages,
   forkTitle,
   overwriteMessage as overwriteMessageContent,
@@ -1545,6 +1546,15 @@ export function StandaloneChatPage() {
             onRemove={(id) => {
               persistContextItems(
                 contextItems.filter((item) => item.id !== id),
+              );
+            }}
+            onEdit={(id, content) => {
+              persistContextItems(
+                contextItems.map((item) =>
+                  item.id === id
+                    ? { ...item, content, tokens: estimateTokens(content) }
+                    : item,
+                ),
               );
             }}
           />

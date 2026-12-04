@@ -516,7 +516,20 @@ export interface ThinkingConfig {
   enabled: boolean;
   /** Token budget for provider-native thinking (e.g. Anthropic budget_tokens). */
   budgetTokens?: number;
+  /**
+   * How much reasoning to spend: `low` | `medium` | `high`.
+   *
+   * This is the user-facing dial; providers that only accept a token
+   * budget get it mapped by the request builder, and a provider with no
+   * effort concept ignores it. Stored separately from `budgetTokens`
+   * because an effort level is what the user chooses, and the budget is
+   * a derived number they should not have to know.
+   */
+  effort?: ThinkingEffort;
 }
+
+/** The reasoning effort levels offered. */
+export type ThinkingEffort = 'low' | 'medium' | 'high';
 
 export interface LLMResult {
   content: string;

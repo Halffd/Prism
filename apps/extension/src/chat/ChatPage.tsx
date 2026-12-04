@@ -24,9 +24,11 @@ import type {
   Message,
   AIConfig,
   SessionContextItem,
+  ThinkingEffort,
 } from '@prism/shared-types';
 import {
   setMessages,
+  updateMessage,
   addMessage,
   setLoading,
   setCurrentSessionId,
@@ -55,6 +57,7 @@ import { SearchPanel } from './SearchPanel';
 import {
   addTag,
   contextItemsFromMessages,
+  estimateTokens,
   forkMessages,
   forkTitle,
   overwriteMessage as overwriteMessageContent,
@@ -246,6 +249,9 @@ export function ChatPage() {
     ? BUILTIN_TOOLS.map((t) => t.name)
     : [];
   const [thinkingEnabled, setThinkingEnabled] = useState(false);
+  /** Reasoning effort; only meaningful while thinking is enabled. */
+  const [thinkingEffort, setThinkingEffort] =
+    useState<ThinkingEffort>('medium');
   const reasoningStorageKey = 'reasoningEnabled';
   const { agents: customAgents, activeAgentId } = useSelector(
     (state: RootState) => state.agents,
@@ -488,6 +494,34 @@ export function ChatPage() {
   };
 
   /**
+   * Removes one attachment from a stored message.
+   *
+   * The text is left alone: a message the user sent with two images and
+   * a prompt is still that prompt, and dropping an image should not drop
+   * the words attached to it. An emptied `images` array is removed
+   * entirely rather than stored as `[]`, so the message stops claiming
+   * to have attachments.
+   */
+  const removeMessageImage = async (message: Message, index: number) => {
+    const images = message.images ?? [];
+    if (index < 0 || index >= images.length) {
+      return;
+    }
+    const next = images.filter((_image, imageIndex) => imageIndex !== index);
+    const updated: Message = {
+      ...message,
+      ...(next.length > 0 ? { images: next } : { images: undefined }),
+    };
+    // The barrel exports the chat-slice action as a two-arg creator;
+    // the object form is aliased to `updateChatMessage`.
+    dispatch(updateMessage(message.id, updated));
+    const rewritten = messages.map((item) =>
+      item.id === message.id ? updated : item,
+    );
+    await saveCurrentChatToDB(rewritten);
+  };
+
+  /**
    * Scrolls to a message and marks it read.
    *
    * The read flag is stored with the transcript, so the message stays
@@ -614,6 +648,27 @@ export function ChatPage() {
     } catch (error) {
       console.error('Failed to save context items:', error);
     }
+  };
+
+  /**
+   * Replaces a context entry's content.
+   *
+   * The tokens are re-estimated from the new content rather than carried
+   * over, because the whole point of editing an entry is to change how
+   * much context it costs. The priority, source and kind are untouched:
+   * the entry is still the same material, just trimmed.
+   */
+  const editContextItem = async (
+    id: string,
+    content: string,
+    title?: string,
+  ) => {
+    const next = contextItems.map((item) =>
+      item.id === id
+        ? { ...item, content, title: title ?? item.title, tokens: estimateTokens(content) }
+        : item,
+    );
+    await persistContextItems(next);
   };
 
   /** Reads the context items of the current session. */
@@ -1144,7 +1199,13 @@ export function ChatPage() {
       const tempConfig = {
         ...reduxAIConfig,
         provider: selectedProvider,
-        thinkingMode: { enabled: thinkingEnabled },
+        // Effort travels with the mode so a saved config keeps the level
+        // the user chose, and the request builder maps it to a token
+        // budget for providers that only accept one.
+        thinkingMode: {
+          enabled: thinkingEnabled,
+          ...(thinkingEnabled ? { effort: thinkingEffort } : {}),
+        },
       };
       // A selected custom model is resolved here so that the request is
       // addressed at the user's own endpoint.
@@ -1856,11 +1917,34 @@ export function ChatPage() {
                   {msg.images && msg.images.length > 0 && (
                     <div className="message-images">
                       {msg.images.map((image, imageIndex) => (
-                        <img
+                        <div
+                          className="message-image"
                           key={`${msg.id}-image-${imageIndex}`}
-                          src={image}
-                          alt={`Attachment ${imageIndex + 1}`}
-                        />
+                        >
+                          <img
+                            src={image}
+                            alt={`Attachment ${imageIndex + 1}`}
+                          />
+                          {/*
+                            Only a user's own attachment can be changed: an
+                            assistant message's images are the result of a
+                            generation, and removing one would misrepresent
+                            what was returned.
+                          */}
+                          {msg.role === 'user' && (
+                            <button
+                              type="button"
+                              className="message-image-remove"
+                              title="Remove this image from the message"
+                              aria-label={`Remove attachment ${imageIndex + 1}`}
+                              onClick={() =>
+                                void removeMessageImage(msg, imageIndex)
+                              }
+                            >
+                              ✕
+                            </button>
+                          )}
+                        </div>
                       ))}
                     </div>
                   )}
@@ -1926,6 +2010,9 @@ export function ChatPage() {
               contextItems.filter((item) => item.id !== id),
             );
           }}
+          onEdit={(id, content, title) =>
+            void editContextItem(id, content, title)
+          }
         />
       ) : null}
 
@@ -2263,6 +2350,28 @@ export function ChatPage() {
           >
             <Icon name="psychology" title="Thinking mode" />
           </button>
+          {/*
+            Effort only means something once thinking is on, so it appears
+            beside the toggle rather than always sitting in the toolbar.
+            The request builder maps it to a provider's token budget, so
+            a provider that thinks natively spends more or less; one that
+            does not ignores it.
+          */}
+          {thinkingEnabled && (
+            <select
+              className="mode-toggle-select"
+              value={thinkingEffort}
+              onChange={(event) =>
+                setThinkingEffort(event.target.value as ThinkingEffort)
+              }
+              aria-label="Reasoning effort"
+              title="How much reasoning to spend"
+            >
+              <option value="low">Low</option>
+              <option value="medium">Medium</option>
+              <option value="high">High</option>
+            </select>
+          )}
           <button
             onClick={sendMessage}
             disabled={loading || !input.trim()}

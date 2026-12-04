@@ -295,7 +295,7 @@ export class ClaudeLLMService implements LLMService {
       if (request.thinking?.enabled) {
         body.thinking = {
           type: 'enabled',
-          budget_tokens: request.thinking.budgetTokens ?? 4096,
+          budget_tokens: resolveThinkingBudget(request.thinking),
         };
         delete body.temperature;
         delete body.top_p;
@@ -884,4 +884,34 @@ export class PerplexityLLMService implements LLMService {
       'sonar-pro',
     );
   }
+}
+
+/**
+ * The token budget a thinking configuration maps to.
+ *
+ * A user-facing dial ("low"/"high") and a token budget are the same
+ * decision expressed twice; the effort level wins when both are set,
+ * because it is the one the user actually chose. The numbers are
+ * Anthropic's documented minimum (1024) scaled up, and a provider that
+ * ignores thinking never sees them.
+ *
+ * Exported so the mapping is testable on its own — the request builders
+ * are where the number lands, but this is where the decision is made.
+ */
+const THINKING_EFFORT_BUDGETS: Record<string, number> = {
+  low: 1024,
+  medium: 4096,
+  high: 16384,
+};
+
+/** The budget Anthropic's endpoint is given for this thinking config. */
+export function resolveThinkingBudget(thinking: {
+  effort?: string;
+  budgetTokens?: number;
+}): number {
+  return (
+    (thinking.effort ? THINKING_EFFORT_BUDGETS[thinking.effort] : undefined) ??
+    thinking.budgetTokens ??
+    4096
+  );
 }

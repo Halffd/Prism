@@ -47,7 +47,14 @@ export function MessageActions({
   };
 
   const submitEdit = () => {
-    onOverwrite(message, index, draft);
+    // Trimmed, and refused when empty: an edited prompt with stray
+    // whitespace changes what the provider receives, and a mis-click on an
+    // empty editor must not blank the stored text.
+    const next = draft.trim();
+    if (!next) {
+      return;
+    }
+    onOverwrite(message, index, next);
     setEditing(false);
   };
 
