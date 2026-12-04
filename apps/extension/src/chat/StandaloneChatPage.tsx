@@ -1260,6 +1260,13 @@ export function StandaloneChatPage() {
             <option value="poe">Poe</option>
           </select>
 
+          {/*
+            `StandaloneChatPage` is not the chat tab's component — that is
+            `ChatPage`, which the Redux store backs and where the picker
+            lives. This page keeps its own select because it is rendered
+            outside the store (see `chat-entry.tsx`, which mounts
+            `ChatPage`, not this one).
+          */}
           {availableModels.length > 0 && (
             <select
               value={aiConfig.model || ''}

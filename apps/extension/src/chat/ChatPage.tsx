@@ -7,7 +7,8 @@ import { atomDark } from 'react-syntax-highlighter/dist/esm/styles/prism';
 import { MermaidRenderer, Icon } from '@prism/ui-components';
 import { UnifiedAIClient } from '@prism/api-client';
 import { selectAutoModel } from '@prism/ai-core';
-import { ModelSelector } from '../components/ModelSelector';
+import { ModelPicker } from '../components/ModelPicker';
+import { ProviderSetup } from '../components/ProviderSetup';
 import { customModelOptions } from './custom-model';
 import { resolveModels, withSelectedModel } from '../popup/model-cache';
 import {
@@ -287,6 +288,8 @@ export function ChatPage() {
   const [currentMessageIndex, setCurrentMessageIndex] = useState(0);
   const [showMessageSearch, setShowMessageSearch] = useState(false);
   const [showContextPanel, setShowContextPanel] = useState(false);
+  /** Shows the provider setup screen, opened from the model picker. */
+  const [showProviderSetup, setShowProviderSetup] = useState(false);
   const [contextItems, setContextItems] = useState<SessionContextItem[]>([]);
   const [contextTokenBudget, setContextTokenBudget] = useState(4000);
   const [searchableSessions, setSearchableSessions] = useState<
@@ -1576,7 +1579,10 @@ export function ChatPage() {
             <option value="poe">Poe</option>
           </select>
 
-          <ModelSelector />
+          <ModelPicker
+            disabled={loading}
+            onSetupProvider={() => setShowProviderSetup((open) => !open)}
+          />
 
           <button
             onClick={() => {
@@ -1896,6 +1902,12 @@ export function ChatPage() {
 
         <div ref={messagesEndRef} />
       </div>
+
+      {showProviderSetup && (
+        <div className="provider-setup-panel">
+          <ProviderSetup onDone={() => setShowProviderSetup(false)} />
+        </div>
+      )}
 
       {showContextPanel ? (
         <ContextPanel

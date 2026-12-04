@@ -71,6 +71,7 @@ import {
 } from '../chat/chat-tabs';
 import { customModelOptions, resolveRequestConfig } from '../chat/custom-model';
 import { SessionListPanel } from './SessionListPanel';
+import { ProviderSetup } from '../components/ProviderSetup';
 import {
   getProviderOptions,
   loadProviderOptions,
@@ -121,6 +122,8 @@ export function Popup() {
   const [isIframeInjected, setIsIframeInjected] = useState<boolean>(false);
   const [iframeError, setIframeError] = useState<string | null>(null);
   const [showMenu, setShowMenu] = useState(false);
+  /** Shows the provider setup screen, opened from the model picker. */
+  const [showProviderSetup, setShowProviderSetup] = useState(false);
   const [autoSyncEnabled, setAutoSyncEnabled] = useState(false);
   const [autoSyncIntervalId, setAutoSyncIntervalId] =
     useState<NodeJS.Timeout | null>(null);
@@ -2298,7 +2301,14 @@ export function Popup() {
         signInWithGoogle={signInWithGoogle}
         signOut={signOut}
         autoSyncEnabled={autoSyncEnabled}
+        setShowProviderSetup={setShowProviderSetup}
       />
+
+      {showProviderSetup && (
+        <div className="provider-setup-panel">
+          <ProviderSetup onDone={() => setShowProviderSetup(false)} />
+        </div>
+      )}
 
       <PermissionBanner />
 

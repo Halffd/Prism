@@ -1010,6 +1010,183 @@
   }
 }
 
+/* The searchable model picker. It sits in the same header row as the
+   provider select, so it inherits that surface; the popover is the only
+   part that needs its own stacking. */
+.model-picker {
+  position: relative;
+  display: inline-flex;
+  margin: 0 var(--spacing-xs);
+}
+
+.model-picker-input {
+  background: var(--surface-container-high);
+  color: var(--on-surface);
+  border: none;
+  border-radius: var(--radius-pill);
+  padding: 4px 12px;
+  font-size: var(--label-sm);
+  margin: 0 var(--spacing-xs);
+  min-width: 180px;
+}
+
+.model-picker-input:focus {
+  outline: 2px solid var(--primary, #7c5cff);
+  outline-offset: 1px;
+}
+
+.model-picker-popover {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 1000;
+  min-width: 320px;
+  max-width: 460px;
+  background: var(--surface-container-low);
+  border: 1px solid var(--outline-variant, #333);
+  border-radius: var(--radius-md, 8px);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+  overflow: hidden;
+}
+
+.model-picker-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 8px;
+  border-bottom: 1px solid var(--outline-variant, #333);
+}
+
+.model-picker-list {
+  list-style: none;
+  margin: 0;
+  padding: 4px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+/* One model row: the id, then what it does. Long ids must wrap rather
+   than push the chips out of the row. */
+.model-option {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm, 4px);
+  cursor: pointer;
+  font-size: var(--label-sm, 12px);
+}
+
+.model-option.active {
+  background: var(--surface-container-high);
+}
+
+.model-option.selected {
+  color: var(--primary, #7c5cff);
+}
+
+.model-option-id {
+  word-break: break-all;
+}
+
+.model-option-chips {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.model-chip {
+  border: 1px solid var(--outline-variant, #444);
+  background: transparent;
+  color: var(--on-surface-variant, #aaa);
+  border-radius: var(--radius-pill, 999px);
+  padding: 1px 8px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.model-chip.on {
+  border-color: var(--primary, #7c5cff);
+  color: var(--primary, #7c5cff);
+}
+
+.model-chip.small {
+  cursor: default;
+  font-size: 10px;
+}
+
+.model-option-origin {
+  margin-left: auto;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--on-surface-variant, #777);
+}
+
+.model-picker-footer {
+  display: flex;
+  gap: 8px;
+  padding: 8px;
+  border-top: 1px solid var(--outline-variant, #333);
+}
+
+.model-picker-footer button {
+  background: var(--surface-container-high);
+  color: var(--on-surface);
+  border: none;
+  border-radius: var(--radius-pill);
+  padding: 4px 12px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.model-empty {
+  padding: 10px 8px;
+  font-size: var(--label-sm, 12px);
+  color: var(--on-surface-variant, #888);
+}
+
+/* The provider setup screen, opened from the picker. */
+.provider-setup {
+  display: block;
+  padding: var(--spacing-md, 12px);
+  background: var(--surface-container-low);
+  border: 1px solid var(--outline-variant, #333);
+  border-radius: var(--radius-md, 8px);
+  margin: var(--spacing-sm, 8px) 0;
+}
+
+.provider-setup-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: var(--spacing-md, 12px);
+}
+
+.provider-setup-row label {
+  font-size: var(--label-sm, 12px);
+  color: var(--on-surface-variant, #aaa);
+}
+
+.provider-setup-row input {
+  background: var(--surface-container-high);
+  color: var(--on-surface);
+  border: 1px solid var(--outline-variant, #333);
+  border-radius: var(--radius-sm, 4px);
+  padding: 6px 10px;
+  font-size: var(--label-sm, 12px);
+}
+
+.probe-ok {
+  color: var(--success, #4caf50);
+  font-size: var(--label-sm, 12px);
+}
+
+.probe-failed {
+  color: var(--error, #f44336);
+  font-size: var(--label-sm, 12px);
+}
+
 .sync-from-btn,
 .sync-to-btn,
 .autosync-btn {

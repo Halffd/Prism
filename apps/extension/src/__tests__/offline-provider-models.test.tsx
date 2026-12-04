@@ -1,5 +1,7 @@
 import React from 'react';
 import { render, screen, fireEvent } from '@testing-library/react';
+import { Provider } from 'react-redux';
+import { store, setAIConfig, setAvailableModels } from '@prism/redux-store';
 import { HeaderSection } from '../popup/HeaderSection';
 import { getProviderOptions, loadProviderOptions } from '../popup/provider-catalog';
 import {
@@ -91,10 +93,17 @@ describe('Offline provider and model selection', () => {
       apiUrl: 'http://localhost:3000/api',
     };
     const providers = getProviderOptions();
+    // The picker reads the selection from the store, so it is seeded here
+    // too; the props below are what the header itself consumes.
+    store.dispatch(setAIConfig(config));
+    store.dispatch(setAvailableModels(['gpt-4o']));
 
     render(
-      <HeaderSection
-        context={null}
+      // The model picker reads Redux, so the header is rendered inside the
+      // app's own store exactly as the popup mounts it.
+      <Provider store={store}>
+        <HeaderSection
+          context={null}
         aiConfig={config}
         availableModels={['gpt-4o']}
         fetchingModels={false}
@@ -112,7 +121,8 @@ describe('Offline provider and model selection', () => {
         signInWithGoogle={jest.fn()}
         signOut={jest.fn()}
         autoSyncEnabled={false}
-      />,
+        />
+      </Provider>,
     );
 
     const providerSelect = screen.getByLabelText(
@@ -124,11 +134,14 @@ describe('Offline provider and model selection', () => {
     );
     expect(providerSelect.value).toBe('openai');
 
-    const modelSelect = screen.getByLabelText(
-      'Select AI model',
-    ) as HTMLSelectElement;
-    expect(modelSelect.value).toBe('gpt-4o');
-    expect(modelSelect.disabled).toBe(false);
+    // The model control is now the searchable picker: a text input whose
+    // placeholder carries the selected model's id, rather than a select
+    // whose `.value` is the selection.
+    const modelInput = screen.getByRole('combobox', {
+      name: 'Model',
+    }) as HTMLInputElement;
+    expect(modelInput.placeholder).toBe('gpt-4o');
+    expect(modelInput.disabled).toBe(false);
 
     // The Prism API sync is optional and disabled when signed out.
     const syncFrom = screen.getByLabelText(
@@ -142,10 +155,17 @@ describe('Offline provider and model selection', () => {
     const updateAIConfig = jest.fn();
     const updateModel = jest.fn();
     const providers = getProviderOptions();
+    // The picker reads the model list from the store, so the store is
+    // seeded with what the prop used to carry.
+    store.dispatch(setAIConfig(config));
+    store.dispatch(setAvailableModels(['gpt-4o', 'gpt-4o-mini']));
 
     render(
-      <HeaderSection
-        context={null}
+      // The model picker reads Redux, so the header is rendered inside the
+      // app's own store exactly as the popup mounts it.
+      <Provider store={store}>
+        <HeaderSection
+          context={null}
         aiConfig={config}
         availableModels={['gpt-4o', 'gpt-4o-mini']}
         fetchingModels={false}
@@ -163,7 +183,8 @@ describe('Offline provider and model selection', () => {
         signInWithGoogle={jest.fn()}
         signOut={jest.fn()}
         autoSyncEnabled={false}
-      />,
+        />
+      </Provider>,
     );
 
     fireEvent.change(screen.getByLabelText('Select AI provider'), {
@@ -173,9 +194,12 @@ describe('Offline provider and model selection', () => {
       expect.objectContaining({ provider: 'gemini' }),
     );
 
-    fireEvent.change(screen.getByLabelText('Select AI model'), {
-      target: { value: 'gpt-4o-mini' },
-    });
+    // The model picker writes straight to the store, so a selection is a
+    // mousedown on an option rather than a change on a select. The store
+    // is the contract, so assert on it and on the host callback.
+    fireEvent.focus(screen.getByRole('combobox', { name: 'Model' }));
+    fireEvent.mouseDown(screen.getByText('gpt-4o-mini'));
+    expect(store.getState().aiConfig.config.model).toBe('gpt-4o-mini');
     expect(updateModel).toHaveBeenCalledWith('gpt-4o-mini');
   });
 });

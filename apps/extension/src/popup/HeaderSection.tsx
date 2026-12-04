@@ -1,6 +1,7 @@
 import type { AIConfig } from '@prism/shared-types';
 import { Icon } from '@prism/ui-components';
 import type { ProviderOption } from './provider-catalog';
+import { ModelPicker } from '../components/ModelPicker';
 
 interface HeaderSectionProps {
   context: { title?: string; type?: string } | null;
@@ -21,6 +22,8 @@ interface HeaderSectionProps {
   signInWithGoogle: () => void;
   signOut: () => void;
   autoSyncEnabled: boolean;
+  /** Opens the provider setup screen, from the model picker. */
+  setShowProviderSetup: (value: boolean) => void;
 }
 
 /** The icon shown next to the provider name. */
@@ -66,6 +69,7 @@ export const HeaderSection: React.FC<HeaderSectionProps> = ({
   signInWithGoogle,
   signOut,
   autoSyncEnabled,
+  setShowProviderSetup,
 }) => {
   // The Prism API sync is optional: it needs a signed-in user and a
   // reachable API. Normal use — picking a provider, picking a model,
@@ -154,26 +158,17 @@ export const HeaderSection: React.FC<HeaderSectionProps> = ({
           </select>
         )}
 
-        <select
-          value={aiConfig.model || ''}
-          onChange={(e) => updateModel(e.target.value)}
-          className="model-selector"
-          title="Select AI model"
-          aria-label="Select AI model"
-          disabled={fetchingModels || availableModels.length === 0}
-        >
-          {fetchingModels ? (
-            <option value="">Loading models...</option>
-          ) : availableModels.length > 0 ? (
-            availableModels.map((model) => (
-              <option key={model} value={model}>
-                {model}
-              </option>
-            ))
-          ) : (
-            <option value="">No models available</option>
-          )}
-        </select>
+        {/*
+          The searchable picker replaces the plain select. It reads the
+          list this header already fills, and it offers the provider setup
+          screen when the list is empty — which is the case that used to
+          dead-end at "No models available".
+        */}
+        <ModelPicker
+          disabled={fetchingModels}
+          onModelChange={updateModel}
+          onSetupProvider={() => setShowProviderSetup(true)}
+        />
 
         <button
           onClick={() => fetchAvailableModels(aiConfig)}
