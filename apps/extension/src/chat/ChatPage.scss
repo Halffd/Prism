@@ -287,7 +287,26 @@
       }
     }
 
-    .input-footer {
+    /* The composer's own size: characters, words and an estimated token
+       count. It sits under the textarea and above the action row, where
+       it is read without moving the caret away from the draft. */
+    .input-stats {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 2px;
+      margin-top: var(--spacing-xs);
+      font-size: var(--font-xs);
+      color: var(--on-surface-variant, #888);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Images are counted separately from the text, because a picture has
+       no character count that means anything. */
+    .input-stats-attachments {
+      color: var(--on-surface-variant, #888);
+    }
+
+.input-footer {
       display: flex;
       justify-content: flex-end;
       margin-top: var(--spacing-sm);

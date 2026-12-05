@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useSelector, useDispatch } from 'react-redux';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -58,6 +58,8 @@ import {
   addTag,
   contextItemsFromMessages,
   estimateTokens,
+  formatTextStats,
+  textStats,
   forkMessages,
   forkTitle,
   overwriteMessage as overwriteMessageContent,
@@ -213,6 +215,15 @@ export function ChatPage() {
 
   const [input, setInput] = useState('');
   const [uploadedImages, setUploadedImages] = useState<string[]>([]);
+
+  /**
+   * The composer's own size, recomputed per keystroke.
+   *
+   * Measured here rather than on every send, because the number is only
+   * useful while the text is being written — a count that appears after
+   * posting is a report, not a warning.
+   */
+  const composerStats = useMemo(() => textStats(input), [input]);
   const [imageStatus, setImageStatus] = useState('');
   const [showMenu, setShowMenu] = useState(false);
   const [showCharacterSelector, setShowCharacterSelector] = useState(false);
@@ -2293,6 +2304,19 @@ export function ChatPage() {
           disabled={loading}
           rows={3}
         />
+        {/*
+          The composer's own size. Characters, words and an estimated
+          token count, so a long prompt is visible before it is sent
+          rather than discovered when the provider rejects it.
+        */}
+        <div className="input-stats" data-testid="composer-stats">
+          {formatTextStats(composerStats)}
+          {uploadedImages.length > 0 && (
+            <span className="input-stats-attachments">
+              {` · ${uploadedImages.length} image${uploadedImages.length === 1 ? '' : 's'}`}
+            </span>
+          )}
+        </div>
         <div className="input-footer">
           <button
             onClick={() => {

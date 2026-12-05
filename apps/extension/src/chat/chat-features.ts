@@ -402,6 +402,47 @@ export function estimateTokens(text: string): number {
   return cjk + Math.ceil((total - cjk) / 4);
 }
 
+/** What the composer shows about the text it holds. */
+export interface TextStats {
+  /** Unicode code points, so a surrogate pair counts once. */
+  characters: number;
+  /** Whitespace-delimited words. */
+  words: number;
+  /** The same estimate used for context and token budgets. */
+  tokens: number;
+}
+
+/**
+ * Measures a text for the composer's indicator.
+ *
+ * The token figure is deliberately the same function the context budget
+ * uses: a number shown next to the composer must agree with the number
+ * that decides whether a message fits, or the indicator is a guess rather
+ * than a measurement. Characters are counted as code points, because a
+ * browser reports `length` in UTF-16 units and an emoji would otherwise
+ * count twice.
+ */
+export function textStats(text: string): TextStats {
+  if (!text) {
+    return { characters: 0, words: 0, tokens: 0 };
+  }
+  // An empty string has no words, and a whitespace-only draft is still
+  // zero words rather than one.
+  const words = text.trim() === '' ? 0 : text.trim().split(/\s+/).length;
+  return {
+    characters: [...text].length,
+    words,
+    tokens: estimateTokens(text),
+  };
+}
+
+/** The indicator's text, e.g. "12 chars · 3 words · ~4 tokens". */
+export function formatTextStats(stats: TextStats): string {
+  return `${stats.characters} char${stats.characters === 1 ? '' : 's'} · ${
+    stats.words
+  } word${stats.words === 1 ? '' : 's'} · ~${stats.tokens} tokens`;
+}
+
 /**
  * Trims context items to fit a token budget.
  *

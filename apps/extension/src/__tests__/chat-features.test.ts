@@ -7,6 +7,8 @@ import {
   editMessage,
   enabledContextTokens,
   estimateTokens,
+  formatTextStats,
+  textStats,
   forkMessages,
   forkTitle,
   jumpTarget,
@@ -453,5 +455,44 @@ describe('context management', () => {
     );
     expect(items[0].enabled).toBe(false);
     expect(items[0].tokens).toBe(estimateTokens('hello world'));
+  });
+});
+
+describe('composer size', () => {
+  it('counts characters as code points, not UTF-16 units', () => {
+    // An emoji is a surrogate pair in JS, so a plain .length would
+    // report 2 for one character. The composer must not double-count.
+    const stats = textStats('hi 😀');
+    expect(stats.characters).toBe(4);
+  });
+
+  it('counts words, treating whitespace runs as one break', () => {
+    expect(textStats('one two   three').words).toBe(3);
+    expect(textStats('  leading and trailing  ').words).toBe(3);
+  });
+
+  it('reports zero words for a blank or empty draft', () => {
+    expect(textStats('').words).toBe(0);
+    // Whitespace alone is not a word, even though it has length.
+    expect(textStats('   \n\t ').words).toBe(0);
+  });
+
+  it('uses the same token estimate as the context budget', () => {
+    const text = 'a medium length sentence for measuring';
+    expect(textStats(text).tokens).toBe(estimateTokens(text));
+  });
+
+  it('reports zeroes for an empty string', () => {
+    expect(textStats('')).toEqual({ characters: 0, words: 0, tokens: 0 });
+  });
+
+  it('singularises the labels for a one-character draft', () => {
+    expect(formatTextStats(textStats('a'))).toBe('1 char · 1 word · ~1 tokens');
+  });
+
+  it('shows the whole run together, pluralised', () => {
+    expect(formatTextStats(textStats('one two three'))).toBe(
+      '13 chars · 3 words · ~4 tokens',
+    );
   });
 });
