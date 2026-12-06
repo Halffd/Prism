@@ -54,6 +54,8 @@ export struct RunRow {
     title: string,   // the task
     status: string,  // "idle" | "working" | "blocked" | "done"
     step: int,
+    detached: bool,  // lives in the run store, not in this window
+    action: string,  // "" | "Stop" | "Attach" | "Remove" — the row's button
     detail: string,  // the blocked gate, or the answer/error when done
 }
 
@@ -657,6 +659,11 @@ export component AppWindow inherits Window {
     in property <string> run-blocked-tool;
     in property <string> run-blocked-input;
     in property <bool> run-blocked: false;
+    // ---- detached runs + remote machines ----
+    in property <[string]> machine-labels;
+    in-out property <int> machine-idx: 0;
+    callback run-row-action(string);
+    callback run-detach(string);
     // ---- daemon mode ----
     in property <[PaletteRow]> daemon-tasks;
     in-out property <string> daemon-name;
@@ -3499,6 +3506,20 @@ export component AppWindow inherits Window {
                             text <=> agent-task;
                             placeholder-text: "Task for the agent (tools available)";
                         }
+                        // Where the run executes: this machine, or one
+                        // of the SSH machines in the book. The detached
+                        // child reads the same book the CLI wrote.
+                        HorizontalLayout {
+                            spacing: 8px;
+                            ComboBox {
+                                model: machine-labels;
+                                current-index <=> machine-idx;
+                            }
+                            Button {
+                                text: "Detach";
+                                clicked => { run-detach(agent-task); }
+                            }
+                        }
                         HorizontalLayout {
                             spacing: 8px;
                             Button {
@@ -3544,6 +3565,14 @@ export component AppWindow inherits Window {
                                         vertical-alignment: center;
                                         overflow: elide;
                                         horizontal-stretch: 1;
+                                    }
+                                    // A detached row's one action: stop the
+                                    // live process, read the log, or forget
+                                    // the record. Foreground rows have none —
+                                    // the window already owns them.
+                                    if row.action != "" : Button {
+                                        text: row.action;
+                                        clicked => { run-row-action(row.id); }
                                     }
                                 }
                             }

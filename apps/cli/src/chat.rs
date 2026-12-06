@@ -163,18 +163,37 @@ pub mod agent_job {
         ToolRegistry,
     };
     use prism_core::native_tools::{self};
+    use prism_core::runs::RunObserver;
     use prism_core::sandbox::{resolve_policy, ResolvedSandbox, SandboxPolicy};
     use prism_core::subagents::SubagentRegistry;
     use prism_core::transport::{HttpRequest, ReqwestTransport, Transport};
     use std::time::Duration;
 
     struct FilelessLlmStep<'a> {
-        transport: &'a ReqwestTransport,
+        /// Local or remote: the step never learns which, because both
+        /// are `Transport`s to it.
+        transport: &'a dyn Transport,
         base_url: String,
         api_key: String,
         model: String,
         temperature: f32,
         max_tokens: Option<u32>,
+    }
+
+    /// A live tracker and a durable file both want the transitions.
+    /// The loop reports once; this hands one update to each.
+    struct FanOut<'a> {
+        durable: &'a dyn RunObserver,
+        live: &'a prism_core::runs::RunTracker,
+    }
+
+    impl RunObserver for FanOut<'_> {
+        fn observe(&self, id: &str, update: prism_core::runs::RunUpdate) {
+            self.durable.observe(id, update.clone());
+            // The tracker refuses an illegal transition by returning
+            // Err; a status list is not worth failing a run over.
+            let _ = self.live.update(id, update);
+        }
     }
 
     impl<'a> FilelessLlmStep<'a> {
@@ -248,10 +267,82 @@ pub mod agent_job {
         workspace_root: std::path::PathBuf,
         tx: &Sender<Event>,
     ) -> Result<(), String> {
+        spawn_inner(
+            settings,
+            task,
+            workspace_root,
+            Some(tx.clone()),
+            "foreground",
+            // A foreground run's status is a live tracker, not a file:
+            // nothing outlives the window to read one.
+            &prism_core::runs::NoRunObserver,
+            None,
+            None,
+        )
+    }
+
+    /// Spawn a detached run: the same loop, the same tools, but the
+    /// status lives in a durable file rather than in a window, and the
+    /// model calls may go through a remote machine's transport.
+    ///
+    /// Returns the channel the loop's result arrives on. The detached
+    /// caller is a child process waiting to exit, so it reads the one
+    /// result and then ends.
+    pub fn spawn_detached(
+        settings: &Settings,
+        task: &str,
+        workspace_root: std::path::PathBuf,
+        observer: &'static dyn RunObserver,
+        id: &'static str,
+        machine: Option<prism_core::machines::Machine>,
+    ) -> Result<std::sync::mpsc::Receiver<AgentResult>, String> {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        spawn_inner(
+            settings,
+            task,
+            workspace_root,
+            None,
+            id,
+            observer,
+            machine,
+            Some(done_tx),
+        )?;
+        Ok(done_rx)
+    }
+
+    /// One spawn path for both callers: the loop is identical, only
+    /// where its status goes differs.
+    fn spawn_inner(
+        settings: &Settings,
+        task: &str,
+        workspace_root: std::path::PathBuf,
+        tx: Option<Sender<Event>>,
+        id: &'static str,
+        observer: &'static dyn RunObserver,
+        machine: Option<prism_core::machines::Machine>,
+        done: Option<Sender<AgentResult>>,
+    ) -> Result<(), String> {
         let (resolved, api_key) = credentials(settings)?;
+        // A remote machine is reached through SSH to an endpoint on
+        // that machine; the local path is the provider's own base URL.
+        let (base_url, transport): (String, &'static dyn Transport) = match machine {
+            Some(machine) => {
+                if !machine.is_ready() {
+                    return Err(format!("machine {} is not configured", machine.id));
+                }
+                let base_url = machine.base_url.clone();
+                let transport: &'static dyn Transport =
+                    Box::leak(Box::new(prism_core::machines::MachineTransport::new(machine)));
+                (base_url, transport)
+            }
+            None => (
+                resolved.base_url.clone(),
+                Box::leak(Box::new(ReqwestTransport::new())),
+            ),
+        };
         let step_impl = FilelessLlmStep {
-            transport: Box::leak(Box::new(ReqwestTransport::new())),
-            base_url: resolved.base_url.clone(),
+            transport,
+            base_url,
             api_key: api_key.trim().to_string(),
             model: if settings.model.trim().is_empty() {
                 resolved.default_model.clone()
@@ -264,24 +355,31 @@ pub mod agent_job {
         let sandbox = sandbox_posture()?;
         let task = task.to_string();
         let settings = settings.clone();
-        let tx = tx.clone();
 
         // Agent loop runs on its own thread (blocking LLM steps), tools
         // scoped to the workspace root. Mutating tools stay on Ask =>
         // headless deny unless the user flips them with /agent-perms.
         std::thread::spawn(move || {
             let registry = build_registry(&workspace_root, &sandbox);
-            register_mcp(&registry, &tx);
+            if let Some(tx) = &tx {
+                register_mcp(&registry, tx);
+            }
             apply_permissions(&registry, &settings);
 
             let result: AgentResult = {
                 let mut step_fn =
                     |system: &str, hist: &[StepMessage]| step_impl.complete(system, hist);
-                // Status through the run tracker: every step is Working,
-                // a gate is Blocked (headless runs deny, so the hold is
-                // brief), and the run reports Done with its answer.
+                // Status flows two ways at once: the caller's observer
+                // (a durable file for a detached run) and the live
+                // tracker a foreground window renders.
                 let runs = std::sync::Arc::new(prism_core::runs::RunTracker::new());
-                let _ = tx.send(Event::RunStatus("working".into()));
+                if let Some(tx) = &tx {
+                    let _ = tx.send(Event::RunStatus("working".into()));
+                }
+                let observer = FanOut {
+                    durable: observer,
+                    live: runs.as_ref(),
+                };
                 let result = run_with_strategy_observed(
                     &task,
                     &mut step_fn,
@@ -289,18 +387,25 @@ pub mod agent_job {
                     12,
                     &|_, _| false,
                     prism_core::agent::AgentStrategy::React,
-                    "foreground",
-                    runs.as_ref(),
+                    id,
+                    &observer,
                 );
-                let row = runs.record("foreground");
-                let _ = tx.send(Event::RunStatus(match row {
-                    Some(row) if row.status == prism_core::runs::RunStatus::Done => "done".into(),
-                    _ => "failed".into(),
-                }));
+                if let Some(tx) = &tx {
+                    let row = runs.record(id);
+                    let _ = tx.send(Event::RunStatus(match row {
+                        Some(row) if row.status == prism_core::runs::RunStatus::Done => "done".into(),
+                        _ => "failed".into(),
+                    }));
+                }
+                if let Some(done) = &done {
+                    let _ = done.send(result.clone());
+                }
                 result
             };
 
-            let _ = tx.send(Event::AgentDone(result));
+            if let Some(tx) = &tx {
+                let _ = tx.send(Event::AgentDone(result));
+            }
         });
         Ok(())
     }

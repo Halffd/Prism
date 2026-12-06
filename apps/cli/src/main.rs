@@ -75,6 +75,8 @@ fn main() -> anyhow::Result<()> {
             "models" => return cmd::models_cli(rest),
             "send" => return cmd::send_cli(rest),
             "run" => return cmd::run_cli(rest),
+            "runs" => return prism_cli::runs::runs_cli(rest),
+            "machines" => return prism_cli::runs::machines_cli(rest),
             "status" => return cmd::status_cli(rest),
             "agents" => return cmd::agents_cli(rest),
             "permissions" => return cmd::permissions_cli(rest),
@@ -130,7 +132,10 @@ fn print_help() {
     println!("  fork/export/import …          branch and back up chats");
     println!("  models [--provider id] [--fetch] [--json]");
     println!("  send <prompt> [--provider id] [--model id] [--system text] [--json]");
-    println!("  run <task> [--json]           one agent run (tools + MCP)");
+    println!("  run <task> [--json] [--detach] [--machine <id>]");
+    println!("                               one agent run (detach = survives this window)");
+    println!("  runs [ls <machine>|attach <id> [--follow]|stop <id>|rm <id>] [--json]");
+    println!("  machines [list|add <id> <host> <base-url>|select <id>|rm <id>]");
     println!("  agents [list|show <name>|run <name> <task>] [--json]");
     println!("  permissions [list|tools|set <tool> <level>|default <level>|reset [tool]]");
     println!("  mcp [list|tools|test|call <server> <tool> [json]]");
@@ -148,7 +153,8 @@ fn print_help() {
     println!("  sandbox preflight [--policy FILE] [--json]");
     println!();
     println!("env: PRISM_CONFIG_DIR, PRISM_CONVERSATIONS_DIR, PRISM_MCP_CONFIG,");
-    println!("     PRISM_AGENT_SANDBOX_POLICY (policy JSON or path)");
+    println!("     PRISM_AGENT_SANDBOX_POLICY (policy JSON or path),");
+    println!("     PRISM_RUNS_DIR (detached run store), PRISM_MACHINES_FILE (machine book)");
 }
 
 fn run_loop(

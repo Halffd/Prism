@@ -23,6 +23,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
@@ -350,6 +351,394 @@ impl RunTracker {
     }
 }
 
+// ---- detached runs ---------------------------------------------------------
+
+/// One detached run as it sits on disk.
+///
+/// The file is the run's memory. A host that detaches a run writes one
+/// before the process starts; the detached process keeps it current
+/// through [`RunFileObserver`]; a host that lists, attaches to or stops
+/// a run reads it back. There is no daemon here — the pid is the only
+/// claim about who is alive, and it is the only thing `stop` acts on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunFile {
+    /// The id the store assigned.
+    pub id: String,
+    /// The task text, verbatim.
+    pub task: String,
+    /// The last status the run reported.
+    pub status: RunStatus,
+    /// The reporter's last step counter.
+    pub step: usize,
+    /// The gate the run is holding, when blocked.
+    #[serde(default)]
+    pub blocked_on: Option<BlockedOn>,
+    /// The detached process, when one exists. `None` marks a record
+    /// with no process behind it — an imported run, or one whose
+    /// process has been reaped.
+    #[serde(default)]
+    pub pid: Option<u32>,
+    /// The machine the run executes on; empty means this one.
+    #[serde(default)]
+    pub machine: String,
+    /// Where the run writes its transcript.
+    #[serde(default)]
+    pub log: String,
+    /// Creation time, milliseconds since the epoch.
+    #[serde(default)]
+    pub created: u64,
+    /// Last write, milliseconds since the epoch.
+    #[serde(default)]
+    pub updated: u64,
+    /// The answer or the error, when done.
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+impl RunFile {
+    /// A fresh record for a run that has not started yet.
+    pub fn new(id: impl Into<String>, task: impl Into<String>) -> Self {
+        let now = now_millis();
+        RunFile {
+            id: id.into(),
+            task: task.into(),
+            status: RunStatus::Idle,
+            step: 0,
+            blocked_on: None,
+            pid: None,
+            machine: String::new(),
+            log: String::new(),
+            created: now,
+            updated: now,
+            detail: None,
+        }
+    }
+
+    /// Fold one update into the record, honouring the same transitions
+    /// the tracker enforces. An illegal update leaves the record alone
+    /// and reports why — a durable file must not be corrupted by a
+    /// reporter that went wrong.
+    pub fn apply(&mut self, update: &RunUpdate) -> Result<(), String> {
+        transition_allowed(self.status, update.status)?;
+        if update.status == RunStatus::Blocked && update.blocked_on.is_none() {
+            return Err("a blocked run must say what it is blocked on".to_string());
+        }
+        self.status = update.status;
+        self.step = update.step;
+        self.blocked_on = if update.status == RunStatus::Blocked {
+            update.blocked_on.clone()
+        } else {
+            None
+        };
+        if update.status == RunStatus::Done {
+            self.detail = update.detail.clone();
+        }
+        self.updated = now_millis();
+        Ok(())
+    }
+
+    /// Whether the detached process is still running. A record with no
+    /// pid has no process to ask, so it is not alive.
+    pub fn is_alive(&self) -> bool {
+        self.pid.is_some_and(process_alive)
+    }
+
+    /// Whether the run can still report: finished, or its process is
+    /// gone so it never will.
+    pub fn is_finished(&self) -> bool {
+        self.status.is_terminal() || !self.is_alive()
+    }
+}
+
+/// Milliseconds since the epoch, 0 when the clock is unavailable (a
+/// host with a broken clock still gets a record, just not an ordered
+/// one).
+pub fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Whether the process with this pid exists. On Linux the answer comes
+/// from the kernel through `kill(pid, 0)`; elsewhere it comes from the
+/// `kill` binary, which is the same question and one process more to
+/// spend asking.
+pub fn process_alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: kill with signal 0 only probes; it passes no pointers
+        // and touches no memory of ours.
+        let rc = unsafe { libc::kill(pid as i32, 0) };
+        if rc == 0 {
+            return true;
+        }
+        // EPERM means the process exists and belongs to someone else.
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::process::Command::new("kill")
+            .arg("-0")
+            .arg(pid.to_string())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+}
+
+/// Ask a detached run's process to stop.
+///
+/// A signal 15 (terminate) is the polite request: a run in the middle
+/// of a tool call finishes the call and then exits. A process that is
+/// already gone is not an error — the run is stopped either way.
+pub fn terminate(pid: u32) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: as above — a signal delivery, no pointers involved.
+        let rc = unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(());
+        }
+        Err(format!("could not signal {pid}: {err}"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let status = std::process::Command::new("kill")
+            .arg("-TERM")
+            .arg(pid.to_string())
+            .status()
+            .map_err(|e| format!("could not signal {pid}: {e}"))?;
+        if status.success() {
+            return Ok(());
+        }
+        // A signal to a reaped pid fails on every unix; the run is
+        // stopped either way.
+        if process_alive(pid) {
+            return Err(format!("could not signal {pid}: kill exited {status}"));
+        }
+        Ok(())
+    }
+}
+
+/// Stop a detached run: signal its process, then mark the file done so
+/// a listing does not show a corpse as working. Returns the record as
+/// it stands after the stop.
+pub fn stop_run(store: &RunStore, id: &str) -> Result<RunFile, String> {
+    let mut file = store.load(id)?;
+    if let Some(pid) = file.pid {
+        if process_alive(pid) {
+            terminate(pid)?;
+        }
+    }
+    if file.status != RunStatus::Done {
+        file.apply(&RunUpdate::done(
+            file.task.clone(),
+            file.step,
+            "stopped by the host".to_string(),
+        ))?;
+        store.save(&file)?;
+    }
+    Ok(file)
+}
+
+/// Reject an id that would escape the store's directory. Ids are
+/// filenames, so a separator or a dot-dot is a traversal attempt
+/// rather than a name.
+fn check_id(id: &str) -> Result<(), String> {
+    let ok = !id.is_empty()
+        && id != "."
+        && id != ".."
+        && !id.contains('/')
+        && !id.contains('\\')
+        && !id.contains('\0');
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("invalid run id: {id:?}"))
+    }
+}
+
+/// The directory detached run files live in.
+///
+/// `$PRISM_RUNS_DIR` wins (tests and portable installs); otherwise it
+/// is the `runs/` directory beside the settings file, so a run started
+/// by the desktop app is the same run the CLI lists.
+pub fn runs_dir() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("PRISM_RUNS_DIR") {
+        if !dir.is_empty() {
+            return Some(PathBuf::from(dir));
+        }
+    }
+    #[cfg(feature = "native-transport")]
+    {
+        crate::host::config_dir().map(|d| d.join("runs"))
+    }
+    #[cfg(not(feature = "native-transport"))]
+    {
+        None
+    }
+}
+
+/// The durable run list: one JSON file per run, written atomically.
+///
+/// A store is a directory, nothing more. Two hosts that point at the
+/// same directory see the same runs, which is how the CLI and the
+/// desktop app share a list without a daemon between them.
+#[derive(Debug, Clone)]
+pub struct RunStore {
+    dir: PathBuf,
+}
+
+impl RunStore {
+    /// A store rooted at `dir` (created on first write).
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        RunStore { dir: dir.into() }
+    }
+
+    /// The store in the default location, when this host has one.
+    pub fn open_default() -> Option<Self> {
+        runs_dir().map(RunStore::new)
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn path_for(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{id}.json"))
+    }
+
+    /// Where run `id` writes its transcript.
+    pub fn log_path(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{id}.log"))
+    }
+
+    /// A fresh id not already on disk. The millisecond clock keeps the
+    /// list ordered; the suffix keeps two runs started in the same
+    /// millisecond from colliding.
+    pub fn next_id(&self) -> Result<String, String> {
+        let base = format!("run-{}", now_millis());
+        if !self.path_for(&base).exists() {
+            return Ok(base);
+        }
+        for n in 1..1000 {
+            let candidate = format!("{base}-{n}");
+            if !self.path_for(&candidate).exists() {
+                return Ok(candidate);
+            }
+        }
+        Err("could not find a free run id".to_string())
+    }
+
+    /// Write the record. The write is atomic (temp file + rename) so a
+    /// host reading mid-write sees either the old record or the new
+    /// one, never half of one.
+    pub fn save(&self, file: &RunFile) -> Result<(), String> {
+        check_id(&file.id)?;
+        std::fs::create_dir_all(&self.dir)
+            .map_err(|e| format!("create {}: {e}", self.dir.display()))?;
+        let json = serde_json::to_string_pretty(file).map_err(|e| format!("json: {e}"))?;
+        let tmp = self.dir.join(format!("{}.json.tmp", file.id));
+        std::fs::write(&tmp, json).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, self.path_for(&file.id))
+            .map_err(|e| format!("rename to {}: {e}", file.id))?;
+        Ok(())
+    }
+
+    /// Read one record. A missing or unparsable file is an error with
+    /// the path, not a silent `Idle` run.
+    pub fn load(&self, id: &str) -> Result<RunFile, String> {
+        check_id(id)?;
+        let path = self.path_for(id);
+        let text = std::fs::read_to_string(&path).map_err(|_| format!("no run with id {id}"))?;
+        serde_json::from_str(&text).map_err(|e| format!("run {id} is unreadable: {e}"))
+    }
+
+    /// Every record, oldest first. A file that will not parse is
+    /// skipped rather than failing the whole list.
+    pub fn list(&self) -> Vec<RunFile> {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        let mut files: Vec<RunFile> = entries
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+            .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+            .filter_map(|text| serde_json::from_str::<RunFile>(&text).ok())
+            .collect();
+        files.sort_by_key(|f| (f.created, f.id.clone()));
+        files
+    }
+
+    /// Forget one run. The log stays: it is the transcript, and a host
+    /// that removes a run usually wants it after.
+    pub fn remove(&self, id: &str) -> Result<(), String> {
+        check_id(id)?;
+        let path = self.path_for(id);
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(format!("no run with id {id}"))
+            }
+            Err(e) => Err(format!("remove {}: {e}", path.display())),
+        }
+    }
+}
+
+/// The observer a detached run installs.
+///
+/// Every transition is folded into the run's file, so a host that
+/// attaches later — the CLI, another window, a script — sees exactly
+/// where the run is. The write is one small JSON file, so the loop
+/// never waits on it.
+pub struct RunFileObserver {
+    store: RunStore,
+    inner: Mutex<RunFile>,
+}
+
+impl RunFileObserver {
+    /// Observe into `file`, which the store must already hold (call
+    /// [`RunStore::save`] first, so an observer attached to a run that
+    /// never wrote has nothing to read).
+    pub fn new(store: RunStore, file: RunFile) -> Self {
+        RunFileObserver {
+            store,
+            inner: Mutex::new(file),
+        }
+    }
+
+    /// The run as it stands now.
+    pub fn record(&self) -> RunFile {
+        self.lock().clone()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, RunFile> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl RunObserver for RunFileObserver {
+    fn observe(&self, id: &str, update: RunUpdate) {
+        let mut file = self.lock();
+        if file.id != id {
+            return;
+        }
+        if file.apply(&update).is_err() {
+            // The host installed the tracker's rules; a reporter that
+            // breaks them is dropped, exactly as the tracker drops it.
+            return;
+        }
+        let _ = self.store.save(&file);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -543,5 +932,176 @@ mod tests {
         let list = tracker.list();
         assert_eq!(list.len(), 8);
         assert!(list.iter().all(|r| r.status == RunStatus::Done));
+    }
+
+    // ---- detached runs ----
+
+    fn store() -> (tempfile::TempDir, RunStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RunStore::new(dir.path());
+        (dir, store)
+    }
+
+    #[test]
+    fn a_run_file_walks_its_states_and_keeps_its_answer() {
+        let mut file = RunFile::new("run-1", "write the docs");
+        assert_eq!(file.status, RunStatus::Idle);
+        assert!(file.created > 0);
+        file.apply(&RunUpdate::working("write the docs", 1))
+            .unwrap();
+        file.apply(&RunUpdate::blocked(
+            "write the docs",
+            2,
+            blocked("write_file", "docs.md\n---\nhi"),
+        ))
+        .unwrap();
+        assert_eq!(file.blocked_on.as_ref().unwrap().tool, "write_file");
+        file.apply(&RunUpdate::working("write the docs", 3))
+            .unwrap();
+        assert!(file.blocked_on.is_none(), "resuming clears the gate");
+        file.apply(&RunUpdate::done("write the docs", 4, "the answer"))
+            .unwrap();
+        assert_eq!(file.detail.as_deref(), Some("the answer"));
+        assert!(file.updated >= file.created);
+    }
+
+    #[test]
+    fn a_run_file_refuses_a_resurrected_run_and_a_bare_block() {
+        let mut file = RunFile::new("run-1", "t");
+        file.apply(&RunUpdate::working("t", 1)).unwrap();
+        let before = file.clone();
+        // A finished run does not come back, and the record survives.
+        file.apply(&RunUpdate::done("t", 2, "done")).unwrap();
+        let err = file.apply(&RunUpdate::working("t", 3)).unwrap_err();
+        assert!(err.contains("done -> working"), "{err}");
+        assert_eq!(file.step, 2);
+        // A block with nothing to wait for is a host bug.
+        let mut bare = before;
+        let err = bare
+            .apply(&RunUpdate {
+                status: RunStatus::Blocked,
+                task: "t".into(),
+                step: 9,
+                blocked_on: None,
+                detail: None,
+            })
+            .unwrap_err();
+        assert!(err.contains("blocked on"), "{err}");
+        assert_eq!(bare.step, 1, "a refused update changes nothing");
+    }
+
+    #[test]
+    fn a_run_file_knows_when_its_process_is_gone() {
+        // This process is alive; a reaped child is not.
+        let mut file = RunFile::new("run-1", "t");
+        file.pid = Some(std::process::id());
+        assert!(file.is_alive());
+        let child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        let _ = child.wait_with_output();
+        file.pid = Some(pid);
+        assert!(!file.is_alive());
+        file.pid = None;
+        assert!(!file.is_alive(), "a record with no process is not alive");
+        assert!(file.is_finished(), "an idless record is finished");
+    }
+
+    #[test]
+    fn next_id_never_collides_with_a_run_on_disk() {
+        let (_dir, store) = store();
+        let first = store.next_id().unwrap();
+        let mut file = RunFile::new(first.clone(), "t");
+        file.status = RunStatus::Working;
+        store.save(&file).unwrap();
+        let second = store.next_id().unwrap();
+        assert_ne!(first, second);
+        assert!(second.starts_with("run-"), "{second}");
+    }
+
+    #[test]
+    fn the_store_writes_reads_lists_and_removes_runs() {
+        let (_dir, store) = store();
+        let mut first = RunFile::new("run-a", "first");
+        first.status = RunStatus::Working;
+        store.save(&first).unwrap();
+        let mut second = RunFile::new("run-b", "second");
+        second.created = first.created;
+        second.status = RunStatus::Done;
+        second.detail = Some("ok".into());
+        store.save(&second).unwrap();
+
+        let read = store.load("run-b").unwrap();
+        assert_eq!(read.task, "second");
+        assert_eq!(read.detail.as_deref(), Some("ok"));
+
+        let listed = store.list();
+        assert_eq!(listed.len(), 2);
+        // The record file is the only other thing in the directory, and
+        // a save leaves no temp file behind.
+        assert_eq!(listed[0].id, "run-a");
+
+        store.remove("run-a").unwrap();
+        assert_eq!(store.list().len(), 1);
+        assert!(store.load("run-a").unwrap_err().contains("no run with id"));
+        let err = store.remove("run-a").unwrap_err();
+        assert!(err.contains("no run with id"), "{err}");
+    }
+
+    #[test]
+    fn an_id_that_leaves_the_directory_is_refused() {
+        let (_dir, store) = store();
+        let outside = RunFile::new("../escape", "t");
+        assert!(store.save(&outside).is_err());
+        assert!(store.load("../escape").is_err());
+        assert!(store.load("nested/id").is_err());
+    }
+
+    #[test]
+    fn the_file_observer_mirrors_updates_into_the_file() {
+        let (_dir, store) = store();
+        let file = RunFile::new("run-1", "summarise the log");
+        store.save(&file).unwrap();
+        let observer = RunFileObserver::new(store.clone(), file);
+
+        observer.observe("run-1", RunUpdate::working("summarise the log", 1));
+        observer.observe(
+            "run-1",
+            RunUpdate::done("summarise the log", 2, "three errors"),
+        );
+        // A report under another run's id is dropped, not written.
+        observer.observe("run-2", RunUpdate::done("elsewhere", 1, "nope"));
+
+        let on_disk = store.load("run-1").unwrap();
+        assert_eq!(on_disk.status, RunStatus::Done);
+        assert_eq!(on_disk.detail.as_deref(), Some("three errors"));
+        assert_eq!(observer.record().step, 2);
+        assert!(store.load("run-2").is_err());
+    }
+
+    #[test]
+    fn stop_run_signals_the_process_and_marks_the_run_done() {
+        let (_dir, store) = store();
+        // A child that would run for a minute if nobody stopped it.
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut file = RunFile::new("run-1", "long task");
+        file.pid = Some(pid);
+        file.status = RunStatus::Working;
+        store.save(&file).unwrap();
+
+        let stopped = stop_run(&store, "run-1").unwrap();
+        assert_eq!(stopped.status, RunStatus::Done);
+        assert_eq!(stopped.detail.as_deref(), Some("stopped by the host"));
+        // The signal arrived: the child is gone and the file says so.
+        let _ = child.wait();
+        assert!(!process_alive(pid));
+        assert!(stopped.is_finished());
+
+        // Stopping a finished run is a no-op, not an error.
+        let again = stop_run(&store, "run-1").unwrap();
+        assert_eq!(again.detail.as_deref(), Some("stopped by the host"));
     }
 }

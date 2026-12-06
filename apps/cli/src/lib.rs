@@ -5,6 +5,7 @@ pub mod chat;
 pub mod cmd;
 pub mod events;
 pub mod features;
+pub mod runs;
 pub mod serve;
 pub mod state;
 pub mod ui;

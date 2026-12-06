@@ -3,6 +3,8 @@
 slint::include_modules!();
 
 pub mod audio;
+#[cfg(feature = "agent")]
+pub mod detached;
 pub mod graph;
 pub mod image;
 pub mod media;
@@ -276,6 +278,10 @@ pub struct State {
     pub context_items: Vec<prism_core::context::ContextItem>,
     /// Token budget for the attached context.
     pub context_budget: usize,
+    /// When the machine picker last re-read the book, in milliseconds
+    /// since the epoch. The book is a file another process edits, so it
+    /// is refreshed on a slow cadence rather than every timer tick.
+    pub last_machine_refresh: u64,
 }
 
 impl State {
@@ -348,6 +354,7 @@ impl State {
             forked_at_message: None,
             context_items: Vec::new(),
             context_budget: 4000,
+            last_machine_refresh: 0,
         }
     }
 }
@@ -502,7 +509,7 @@ pub fn load_sandbox_policy(source: &str) -> Result<prism_core::sandbox::Resolved
 mod agent_integration {
     use super::*;
     use prism_core::agent::{
-        run_with_strategy_observed, AgentResult, AgentStrategy, CalculatorTool, StepMessage,
+        run_agent, run_with_strategy_observed, AgentResult, CalculatorTool, StepMessage,
         ToolRegistry,
     };
     use prism_core::subagents::SubagentRegistry;
@@ -2591,11 +2598,17 @@ pub fn mic_toggle(ui: &AppWindow, state: &Rc<RefCell<State>>) {
 
 /// Paint the run list from the tracker.
 ///
-/// The tracker owns the rules; this only turns its records into rows.
-/// A blocked row keeps the gate it is holding so the panel can show the
-/// question without asking the core again.
+/// The tracker owns the rules for the runs this window executes; this
+/// only turns its records into rows. A blocked row keeps the gate it is
+/// holding so the panel can show the question without asking the core
+/// again.
+///
+/// Detached runs come from the durable store beside it: they are runs
+/// another window (or the CLI) started, so the panel shows the same
+/// list `prism runs ls` prints. Each durable row says what its button
+/// does — stop it, read its log, or forget the record.
 pub fn paint_runs(ui: &AppWindow, state: &Rc<RefCell<State>>) {
-    let rows = {
+    let mut rows: Vec<RunRow> = {
         let st = state.borrow();
         st.runs
             .list()
@@ -2605,6 +2618,8 @@ pub fn paint_runs(ui: &AppWindow, state: &Rc<RefCell<State>>) {
                 title: record.task.into(),
                 status: record.status.label().into(),
                 step: record.step as i32,
+                detached: false,
+                action: String::new().into(),
                 detail: record
                     .blocked_on
                     .map(|gate| format!("{} {}", gate.tool, gate.input))
@@ -2612,9 +2627,104 @@ pub fn paint_runs(ui: &AppWindow, state: &Rc<RefCell<State>>) {
                     .unwrap_or_default()
                     .into(),
             })
-            .collect::<Vec<_>>()
+            .collect()
     };
+    #[cfg(feature = "agent")]
+    {
+        let durable = crate::shared::detached::durable_runs();
+        // The book names the machine a run used; it is only read when
+        // there is a durable row to name one on.
+        let book = if durable.is_empty() {
+            None
+        } else {
+            Some(crate::shared::detached::machine_book())
+        };
+        for file in &durable {
+            let mut detail = match (&file.blocked_on, &file.detail) {
+                (Some(gate), _) => format!("{} {}", gate.tool, gate.input),
+                (None, Some(detail)) => detail.clone(),
+                (None, None) => match file.pid {
+                    Some(pid) => format!("pid {pid}"),
+                    None => String::new(),
+                },
+            };
+            if !file.machine.is_empty() {
+                let name = match book.as_ref().and_then(|b| {
+                    crate::shared::detached::machine_for(b, file)
+                }) {
+                    Some(machine) => machine.display().to_string(),
+                    None => file.machine.clone(),
+                };
+                detail = format!("{name} · {detail}");
+            }
+            rows.push(RunRow {
+                id: file.id.clone().into(),
+                title: file.task.clone().into(),
+                status: file.status.label().into(),
+                step: file.step as i32,
+                detached: true,
+                action: crate::shared::detached::row_action(file).label().into(),
+                detail: detail.into(),
+            });
+        }
+    }
+    // The machine picker is a file the CLI may have rewritten, so it is
+    // refreshed on a slow cadence rather than on every paint.
+    #[cfg(feature = "agent")]
+    {
+        let now = prism_core::runs::now_millis();
+        let stale = {
+            let st = state.borrow();
+            st.last_machine_refresh == 0 || now.saturating_sub(st.last_machine_refresh) > 1500
+        };
+        if stale {
+            state.borrow_mut().last_machine_refresh = now;
+            let book = crate::shared::detached::machine_book();
+            let labels = crate::shared::detached::machine_labels(&book);
+            ui.set_machine_labels(ModelRc::from(Rc::new(VecModel::from(labels))));
+        }
+    }
     ui.set_run_rows(slint::ModelRc::new(Rc::new(VecModel::from(rows))));
+}
+
+/// The row's button: the panel sends the run id, and this decides what
+/// the host does with it. One callback for every row keeps the .slint
+/// side a single line rather than a per-row action tree.
+#[cfg(feature = "agent")]
+pub fn run_row_action(
+    ui: &AppWindow,
+    state: &Rc<RefCell<State>>,
+    lines_model: &Rc<VecModel<ChatLine>>,
+    id: &str,
+) {
+    let Some(store) = crate::shared::detached::open_store() else {
+        push_system(ui, state, lines_model, "no run store on this host".into());
+        return;
+    };
+    let Ok(file) = store.load(id) else {
+        push_system(ui, state, lines_model, format!("no run with id {id}"));
+        return;
+    };
+    match crate::shared::detached::row_action(&file) {
+        crate::shared::detached::RowAction::Stop => {
+            crate::shared::detached::stop(ui, state, lines_model, id)
+        }
+        crate::shared::detached::RowAction::Attach => {
+            crate::shared::detached::attach(ui, state, lines_model, id)
+        }
+        crate::shared::detached::RowAction::Remove => {
+            crate::shared::detached::remove(ui, state, lines_model, id)
+        }
+    }
+}
+
+#[cfg(not(feature = "agent"))]
+pub fn run_row_action(
+    _ui: &AppWindow,
+    _state: &Rc<RefCell<State>>,
+    _lines_model: &Rc<VecModel<ChatLine>>,
+    _id: &str,
+) {
 }
 
 /// Take the oldest gate a worker is holding, and show it.
@@ -4203,6 +4313,46 @@ pub fn run_ui() {
         ui.on_run_deny(move || {
             let Some(ui) = ui_w.upgrade() else { return };
             answer_ask(&ui, &state_c, false);
+        });
+    }
+    // ---- detached runs: one button per durable row ----
+    #[cfg(feature = "agent")]
+    {
+        let ui_w = ui.as_weak();
+        let state_c = state.clone();
+        let lines_c = lines_model.clone();
+        ui.on_run_row_action(move |id| {
+            let Some(ui) = ui_w.upgrade() else { return };
+            run_row_action(&ui, &state_c, &lines_c, &id.to_string());
+        });
+    }
+    #[cfg(not(feature = "agent"))]
+    {
+        let ui_w = ui.as_weak();
+        let state_c = state.clone();
+        let lines_c = lines_model.clone();
+        ui.on_run_row_action(move |id| {
+            let _ = (id, &ui_w, &state_c, &lines_c);
+        });
+    }
+    // ---- detach the composer's task through the CLI ----
+    #[cfg(feature = "agent")]
+    {
+        let ui_w = ui.as_weak();
+        let state_c = state.clone();
+        let lines_c = lines_model.clone();
+        ui.on_run_detach(move |task| {
+            let Some(ui) = ui_w.upgrade() else { return };
+            crate::shared::detached::start(&ui, &state_c, &lines_c, &task, ui.get_machine_idx());
+        });
+    }
+    #[cfg(not(feature = "agent"))]
+    {
+        let ui_w = ui.as_weak();
+        let state_c = state.clone();
+        let lines_c = lines_model.clone();
+        ui.on_run_detach(move |task| {
+            let _ = (task, &ui_w, &state_c, &lines_c);
         });
     }
     // ---- composer microphone ----

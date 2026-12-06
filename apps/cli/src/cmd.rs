@@ -36,7 +36,15 @@ fn positional(args: &[String]) -> Vec<&str> {
         if arg.starts_with("--") {
             if matches!(
                 arg.as_str(),
-                "--model" | "--provider" | "--system" | "--limit" | "--json" | "--target" | "--ttl"
+                "--model"
+                    | "--provider"
+                    | "--system"
+                    | "--limit"
+                    | "--json"
+                    | "--target"
+                    | "--ttl"
+                    | "--machine"
+                    | "--resume-run"
             ) {
                 skip = !matches!(arg.as_str(), "--json");
             }
@@ -284,13 +292,36 @@ pub fn send_cli(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `prism run <task> [--json]` — one agent run (tools + subagent
-/// registry), printing every step and the final answer.
+/// `prism run <task> [--json] [--detach] [--machine <id>]` — one agent
+/// run (tools + subagent registry), printing every step and the final
+/// answer.
+///
+/// `--detach` hands the run to a child process: the command returns
+/// with the run's id and the run keeps going (see `runs::start_detached`).
+/// `--resume-run <id>` is the other half — the child process's own
+/// invocation of the same command.
 pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
+    if let Some(id) = value_after(args, "--resume-run") {
+        return crate::runs::resume_run(id);
+    }
+    if args.iter().any(|a| a == "--detach") {
+        let task = positional(args).join(" ");
+        let machine = value_after(args, "--machine");
+        let id = crate::runs::start_detached(&task, machine).map_err(anyhow::Error::msg)?;
+        if json_flag(args) {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({ "id": id }))?
+            );
+        } else {
+            println!("detached run {id} (attach with: prism runs attach {id})");
+        }
+        return Ok(());
+    }
     let words = positional(args);
     let task = words.join(" ");
     if task.trim().is_empty() {
-        anyhow::bail!("usage: prism run <task> [--json]");
+        anyhow::bail!("usage: prism run <task> [--json] [--detach] [--machine <id>]");
     }
     let settings = load();
     let workspace = std::env::current_dir()?;
