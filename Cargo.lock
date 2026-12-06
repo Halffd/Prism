@@ -6368,6 +6368,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "candle-core",
+ "candle-nn",
  "candle-transformers",
  "dirs",
  "futures-util",
