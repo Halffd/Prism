@@ -41,6 +41,8 @@ mod graph_tests;
 pub mod candle_llm;
 #[cfg(feature = "candle-sd")]
 pub mod candle_sd;
+#[cfg(feature = "candle-sd")]
+pub mod candle_video;
 pub mod catalog;
 pub mod client;
 pub mod commands;
@@ -50,6 +52,7 @@ pub mod conversations;
 #[cfg(feature = "native-transport")]
 pub mod host;
 pub mod local;
+pub mod machines;
 #[cfg(feature = "native-transport")]
 pub mod mcp;
 pub mod media;
