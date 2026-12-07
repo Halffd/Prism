@@ -45,6 +45,7 @@ fn positional(args: &[String]) -> Vec<&str> {
                     | "--ttl"
                     | "--machine"
                     | "--resume-run"
+                    | "--workspace"
             ) {
                 skip = !matches!(arg.as_str(), "--json");
             }
@@ -292,9 +293,9 @@ pub fn send_cli(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `prism run <task> [--json] [--detach] [--machine <id>]` — one agent
-/// run (tools + subagent registry), printing every step and the final
-/// answer.
+/// `prism run <task> [--json] [--detach] [--machine <id>] [--workspace <dir>]` —
+/// one agent run (tools + subagent registry), printing every step and
+/// the final answer.
 ///
 /// `--detach` hands the run to a child process: the command returns
 /// with the run's id and the run keeps going (see `runs::start_detached`).
@@ -307,7 +308,9 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
     if args.iter().any(|a| a == "--detach") {
         let task = positional(args).join(" ");
         let machine = value_after(args, "--machine");
-        let id = crate::runs::start_detached(&task, machine).map_err(anyhow::Error::msg)?;
+        let workspace = value_after(args, "--workspace");
+        let id =
+            crate::runs::start_detached(&task, machine, workspace).map_err(anyhow::Error::msg)?;
         if json_flag(args) {
             println!(
                 "{}",
@@ -321,10 +324,19 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
     let words = positional(args);
     let task = words.join(" ");
     if task.trim().is_empty() {
-        anyhow::bail!("usage: prism run <task> [--json] [--detach] [--machine <id>]");
+        anyhow::bail!(
+            "usage: prism run <task> [--json] [--detach] [--machine <id>] [--workspace <dir>]"
+        );
     }
     let settings = load();
-    let workspace = std::env::current_dir()?;
+    // The flag wins over the remembered workspace, which wins over the
+    // working directory — the same precedence every host applies.
+    let workspace = match value_after(args, "--workspace") {
+        Some(dir) => prism_core::workspace::open_root(dir).map_err(anyhow::Error::msg)?,
+        None => settings
+            .workspace_root()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default()),
+    };
     let (tx, rx) = std::sync::mpsc::channel::<Event>();
     chat::agent_job::spawn(&settings, &task, workspace, &tx).map_err(anyhow::Error::msg)?;
     let mut result = None;
@@ -1183,4 +1195,37 @@ pub fn uninstall_cli(args: &[String]) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// `prism workspace [<dir>|show|off]` — the root the agent's file tools
+/// and the IDE panels are scoped to. Remembered in settings, so the
+/// TUI, the CLI and the desktop share one folder.
+pub fn workspace_cli(args: &[String]) -> anyhow::Result<()> {
+    let want = positional(args).first().copied().unwrap_or("show");
+    match want {
+        "show" => {
+            let settings = load();
+            let root = settings
+                .workspace_root()
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_default();
+            println!("{}", root.display());
+            Ok(())
+        }
+        "off" => {
+            let mut settings = load();
+            settings.workspace = String::new();
+            save(&settings)?;
+            println!("workspace: unset (runs use the working directory)");
+            Ok(())
+        }
+        dir => match host::open_workspace(dir) {
+            // The core's topic line already names the topic.
+            Ok(ws) => {
+                println!("{}", ws.topic());
+                Ok(())
+            }
+            Err(e) => anyhow::bail!("{e}"),
+        },
+    }
 }

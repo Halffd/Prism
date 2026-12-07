@@ -146,6 +146,27 @@ pub fn save_settings(s: &Settings) -> Result<(), String> {
     settings::save_settings(storage(), &path, s).map_err(|e| e.to_string())
 }
 
+// --- workspace (the root the agent's file tools are scoped to) ---
+
+/// Open `input` as the workspace root and remember it in settings, so
+/// every host (CLI, TUI, desktop) and every later run executes against
+/// the same folder. A path that is not a directory fails with the
+/// reason, leaving the previous workspace in place.
+pub fn open_workspace(input: &str) -> Result<crate::workspace::Workspace, String> {
+    let workspace = crate::workspace::Workspace::open(input)?;
+    let mut settings = load_settings();
+    settings.workspace = workspace.root.display().to_string();
+    save_settings(&settings)?;
+    Ok(workspace)
+}
+
+/// The workspace this host is scoped to, or `None` when no root is
+/// set (the working directory stands in).
+pub fn load_workspace() -> Option<crate::workspace::Workspace> {
+    let root = load_settings().workspace_root()?;
+    Some(crate::workspace::Workspace { root })
+}
+
 pub fn list_conversations() -> Vec<ConversationMeta> {
     match conversations_dir() {
         Some(dir) => conversations::list_conversations(storage(), &dir),

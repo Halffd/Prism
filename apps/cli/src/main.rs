@@ -1,44 +1,14 @@
 //! Prism CLI — native terminal harness over `prism-core`.
 //!
-//! Event-driven: input threads and chat jobs push `Event`s; the main
-//! loop applies them to one `App` and redraws. State (conversations,
-//! settings) lives on disk through the core's storage, so a restart
-//! resumes the most recent chat.
+//! Command dispatch only. The terminal UI itself is a shared server
+//! plus a client per shell (`tui_server`), so `prism`, `prism tui` and
+//! `prism attach` all end in the same place: one process that owns the
+//! state, and this shell attached to it.
 
 use anyhow::Context;
 use prism_cli::acp;
 use prism_cli::cmd;
-use prism_cli::events::{self, Event};
 use prism_cli::serve;
-use prism_cli::state::App;
-use prism_cli::ui;
-use std::io::stdout;
-use std::sync::mpsc::{Receiver, Sender};
-use std::time::Duration;
-
-struct TerminalGuard;
-impl TerminalGuard {
-    fn new() -> anyhow::Result<Self> {
-        crossterm::terminal::enable_raw_mode().context("enable raw mode")?;
-        crossterm::execute!(
-            stdout(),
-            crossterm::terminal::EnterAlternateScreen,
-            crossterm::event::EnableMouseCapture
-        )
-        .context("enter alternate screen")?;
-        Ok(TerminalGuard)
-    }
-}
-impl Drop for TerminalGuard {
-    fn drop(&mut self) {
-        let _ = crossterm::execute!(
-            stdout(),
-            crossterm::event::DisableMouseCapture,
-            crossterm::terminal::LeaveAlternateScreen
-        );
-        let _ = crossterm::terminal::disable_raw_mode();
-    }
-}
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -77,6 +47,7 @@ fn main() -> anyhow::Result<()> {
             "run" => return cmd::run_cli(rest),
             "runs" => return prism_cli::runs::runs_cli(rest),
             "machines" => return prism_cli::runs::machines_cli(rest),
+            "workspace" => return cmd::workspace_cli(rest),
             "status" => return cmd::status_cli(rest),
             "agents" => return cmd::agents_cli(rest),
             "permissions" => return cmd::permissions_cli(rest),
@@ -93,30 +64,38 @@ fn main() -> anyhow::Result<()> {
             "stop-all" => return serve::stop_all_cli(rest),
             "serve" => return serve::serve_cli(rest),
             "acp" => return acp::acp_cli(rest),
-            "tui" | "ui" => {}
+            "tui" | "ui" => {
+                // One TUI process, many shells: `prism tui` starts the
+                // shared server when none is running and attaches this
+                // shell to it; the other flags are the server itself,
+                // another shell, and the stop.
+                let mut server = false;
+                let mut stop = false;
+                for a in rest {
+                    match a.as_str() {
+                        "--server" => server = true,
+                        "--stop" => stop = true,
+                        "--attach" => {}
+                        other => anyhow::bail!("unknown tui flag: {other} (see prism --help)"),
+                    }
+                }
+                if stop {
+                    return prism_cli::tui_server::stop_server();
+                }
+                if server {
+                    return prism_cli::tui_server::serve();
+                }
+                return prism_cli::tui_server::attach();
+            }
+            "attach" => return prism_cli::tui_server::attach(),
             "sandbox" => return sandbox_cli(std::env::args().skip(2)),
             other => anyhow::bail!("unknown argument: {other} (see prism --help)"),
         }
     }
 
-    run_tui()
-}
-
-fn run_tui() -> anyhow::Result<()> {
-    let settings = prism_core::host::load_settings();
-    let mut app = App::new(settings);
-    let (tx, rx) = std::sync::mpsc::channel::<Event>();
-    events::spawn_input(tx.clone());
-
-    let _guard = TerminalGuard::new();
-    let mut terminal = ratatui::init();
-    let res = run_loop(&mut terminal, &mut app, &rx, &tx);
-    ratatui::restore();
-    drop(_guard);
-
-    // Persist whatever happened before exiting.
-    app.save();
-    res
+    // No command: the terminal UI, which is a client of the shared
+    // TUI server (see tui_server). `prism tui` is the same path.
+    prism_cli::tui_server::attach()
 }
 
 fn print_help() {
@@ -132,10 +111,13 @@ fn print_help() {
     println!("  fork/export/import …          branch and back up chats");
     println!("  models [--provider id] [--fetch] [--json]");
     println!("  send <prompt> [--provider id] [--model id] [--system text] [--json]");
-    println!("  run <task> [--json] [--detach] [--machine <id>]");
+    println!("  tui [--server|--attach|--stop]  the terminal UI: one server process, any shell attaches");
+    println!("  attach                          another shell onto the running TUI server");
+    println!("  run <task> [--json] [--detach] [--machine <id>] [--workspace <dir>]");
     println!("                               one agent run (detach = survives this window)");
     println!("  runs [ls <machine>|attach <id> [--follow]|stop <id>|rm <id>] [--json]");
     println!("  machines [list|add <id> <host> <base-url>|select <id>|rm <id>]");
+    println!("  workspace [<dir>|show|off]         scope agent tools + detached runs to a folder");
     println!("  agents [list|show <name>|run <name> <task>] [--json]");
     println!("  permissions [list|tools|set <tool> <level>|default <level>|reset [tool]]");
     println!("  mcp [list|tools|test|call <server> <tool> [json]]");
@@ -154,33 +136,8 @@ fn print_help() {
     println!();
     println!("env: PRISM_CONFIG_DIR, PRISM_CONVERSATIONS_DIR, PRISM_MCP_CONFIG,");
     println!("     PRISM_AGENT_SANDBOX_POLICY (policy JSON or path),");
-    println!("     PRISM_RUNS_DIR (detached run store), PRISM_MACHINES_FILE (machine book)");
-}
-
-fn run_loop(
-    terminal: &mut ratatui::DefaultTerminal,
-    app: &mut App,
-    rx: &Receiver<Event>,
-    tx: &Sender<Event>,
-) -> anyhow::Result<()> {
-    let mut tick: u64 = 0;
-    loop {
-        terminal
-            .draw(|f| ui::draw(f, app))
-            .context("terminal draw")?;
-        match rx.recv_timeout(Duration::from_millis(events::TICK_MILLIS)) {
-            Ok(ev) => app.handle(ev, tx),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                tick += 1;
-                app.handle(Event::Tick(tick), tx);
-            }
-            // Every sender is gone: the app cannot receive anything anymore.
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
-        }
-        if app.quit {
-            return Ok(());
-        }
-    }
+    println!("     PRISM_RUNS_DIR (detached run store), PRISM_MACHINES_FILE (machine book),");
+    println!("     PRISM_TUI_SOCKET (shared TUI server socket)");
 }
 
 /// `prism sandbox preflight [--policy FILE] [--json]` — probe the host

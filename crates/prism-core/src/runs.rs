@@ -381,6 +381,12 @@ pub struct RunFile {
     /// The machine the run executes on; empty means this one.
     #[serde(default)]
     pub machine: String,
+    /// The workspace root the run's file tools are scoped to; empty
+    /// means the process's working directory. Recorded so a run resumed
+    /// later (or by another host) reads and writes the same tree it
+    /// started against.
+    #[serde(default)]
+    pub workspace: String,
     /// Where the run writes its transcript.
     #[serde(default)]
     pub log: String,
@@ -407,6 +413,7 @@ impl RunFile {
             blocked_on: None,
             pid: None,
             machine: String::new(),
+            workspace: String::new(),
             log: String::new(),
             created: now,
             updated: now,
@@ -465,6 +472,12 @@ pub fn now_millis() -> u64 {
 /// `kill` binary, which is the same question and one process more to
 /// spend asking.
 pub fn process_alive(pid: u32) -> bool {
+    // pid 0 is the caller's own process group and a pid above the
+    // signed range wraps negative for `kill`, which then asks about a
+    // whole group rather than one process. Neither is a run.
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
     #[cfg(target_os = "linux")]
     {
         // SAFETY: kill with signal 0 only probes; it passes no pointers

@@ -145,7 +145,45 @@ PY
 echo "== 8. a finished run cannot run again =="
 "$bin" run --resume-run "$id" 2>&1 | tail -1
 
-echo "== 9. rm refuses a live run, then removes a dead one =="
+echo "== 9. the workspace scope is remembered and recorded per run =="
+ws=$work/ws
+mkdir -p "$ws/src"
+echo "package main" > "$ws/src/main.go"
+"$bin" workspace "$ws" | sed 's/^/workspace: /'
+"$bin" workspace show | grep -qx "$ws" || fail "the workspace was not remembered"
+# A run started without the flag is scoped to the remembered root.
+out3=$("$bin" run "remembered scope" --detach --json)
+scoped_id=$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read())["id"])' <<<"$out3")
+python3 - "$runs/$scoped_id.json" <<'PY'
+import json, sys, time
+path = sys.argv[1]
+for _ in range(100):
+    f = json.load(open(path))
+    if f["status"] == "done":
+        break
+    time.sleep(0.1)
+print("recorded workspace:", f["workspace"])
+assert f["workspace"] != "", f
+PY
+# The flag overrides it for that run only.
+other=$work/other
+mkdir -p "$other"
+out4=$("$bin" run "explicit scope" --detach --json --workspace "$other")
+explicit_id=$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read())["id"])' <<<"$out4")
+python3 - "$runs/$explicit_id.json" <<'PY'
+import json, sys, time
+path = sys.argv[1]
+for _ in range(100):
+    f = json.load(open(path))
+    if f["status"] == "done":
+        break
+    time.sleep(0.1)
+print("explicit workspace:", f["workspace"])
+assert f["workspace"].endswith("/other"), f
+PY
+"$bin" workspace off | sed 's/^/workspace: /'
+
+echo "== 10. rm refuses a live run, then removes a dead one =="
 "$bin" runs rm "$long_id"
 "$bin" runs ls
 

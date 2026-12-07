@@ -134,6 +134,10 @@ pub struct Settings {
     pub prism_api_url: String,
     /// Bearer JWT for the Prism API server (server mode).
     pub prism_api_token: String,
+    /// The workspace root the agent's file tools and the IDE panels are
+    /// scoped to. Empty means "the process's working directory", which
+    /// is what a shell start means anyway.
+    pub workspace: String,
     /// User-defined providers: alias a built-in provider onto a custom
     /// base URL, or add a bare OpenAI-compatible endpoint. Keyed by
     /// provider id.
@@ -177,6 +181,7 @@ impl Default for Settings {
             local_base_url: "http://localhost:11434/v1".into(),
             prism_api_url: "http://localhost:3000".into(),
             prism_api_token: String::new(),
+            workspace: String::new(),
             custom_providers: HashMap::new(),
             communication_mode: "off".into(),
             tool_permissions: HashMap::new(),
@@ -188,6 +193,17 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// The workspace root, when one is set: the directory the agent's
+    /// file tools are scoped to and the IDE panels show. `None` means
+    /// "the working directory", so a caller that has no workspace
+    /// behaves exactly as a shell does.
+    pub fn workspace_root(&self) -> Option<std::path::PathBuf> {
+        if self.workspace.trim().is_empty() {
+            return None;
+        }
+        Some(std::path::PathBuf::from(self.workspace.trim()))
+    }
+
     /// Key for the given provider (per-provider map; legacy `api_key`
     /// applies when the map has no entry — e.g. just after migration).
     /// Falls back to the provider's environment variables when the user
@@ -633,6 +649,22 @@ mod tests {
             "http://10.0.0.5:8000/v1"
         );
         assert_eq!(back.custom_providers["vllm"].headers["X-Tenant"], "a");
+    }
+
+    #[test]
+    fn the_workspace_root_is_unset_until_a_folder_is_remembered() {
+        let mut s = Settings::default();
+        // Empty means the working directory, the same thing a shell
+        // start means, and it must not become a path.
+        assert_eq!(s.workspace_root(), None);
+        s.workspace = "   ".into();
+        assert_eq!(s.workspace_root(), None);
+        s.workspace = "  /srv/code  ".into();
+        assert_eq!(
+            s.workspace_root(),
+            Some(std::path::PathBuf::from("/srv/code")),
+            "the stored path is trimmed rather than used raw"
+        );
     }
 
     #[test]

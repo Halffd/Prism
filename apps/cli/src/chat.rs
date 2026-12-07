@@ -261,23 +261,51 @@ pub mod agent_job {
 
     /// Spawn the agent loop; `tx` receives `Event::Stream` updates keyed
     /// as system lines (step thoughts/actions) plus the final answer.
+    ///
+    /// The loop's status lands in a tracker the caller supplies (or a
+    /// private one when it does not), so a host can render a run list
+    /// while the loop runs. `id` names the run in that tracker.
     pub fn spawn(
         settings: &Settings,
         task: &str,
         workspace_root: std::path::PathBuf,
         tx: &Sender<Event>,
     ) -> Result<(), String> {
+        spawn_into(
+            settings,
+            task,
+            workspace_root,
+            tx,
+            None,
+            "foreground".to_string(),
+            None,
+        )
+    }
+
+    /// Spawn with the caller's own run tracker, id and machine — the
+    /// form an interactive host (the TUI, the desktop) uses, because it
+    /// wants to show the run while it runs.
+    pub fn spawn_into(
+        settings: &Settings,
+        task: &str,
+        workspace_root: std::path::PathBuf,
+        tx: &Sender<Event>,
+        runs: Option<std::sync::Arc<prism_core::runs::RunTracker>>,
+        id: String,
+        machine: Option<prism_core::machines::Machine>,
+    ) -> Result<(), String> {
         spawn_inner(
             settings,
             task,
             workspace_root,
             Some(tx.clone()),
-            "foreground",
-            // A foreground run's status is a live tracker, not a file:
-            // nothing outlives the window to read one.
+            // No durable observer: nothing outlives the window to read a
+            // file, so the live tracker is the whole record.
             &prism_core::runs::NoRunObserver,
+            id,
+            machine,
             None,
-            None,
+            runs,
         )
     }
 
@@ -302,10 +330,11 @@ pub mod agent_job {
             task,
             workspace_root,
             None,
-            id,
             observer,
+            id.to_string(),
             machine,
             Some(done_tx),
+            None,
         )?;
         Ok(done_rx)
     }
@@ -317,10 +346,11 @@ pub mod agent_job {
         task: &str,
         workspace_root: std::path::PathBuf,
         tx: Option<Sender<Event>>,
-        id: &'static str,
         observer: &'static dyn RunObserver,
+        id: String,
         machine: Option<prism_core::machines::Machine>,
         done: Option<Sender<AgentResult>>,
+        live_runs: Option<std::sync::Arc<prism_core::runs::RunTracker>>,
     ) -> Result<(), String> {
         let (resolved, api_key) = credentials(settings)?;
         // A remote machine is reached through SSH to an endpoint on
@@ -371,8 +401,13 @@ pub mod agent_job {
                     |system: &str, hist: &[StepMessage]| step_impl.complete(system, hist);
                 // Status flows two ways at once: the caller's observer
                 // (a durable file for a detached run) and the live
-                // tracker a foreground window renders.
-                let runs = std::sync::Arc::new(prism_core::runs::RunTracker::new());
+                // tracker a foreground window renders. A caller that
+                // supplied no tracker gets a private one, so the loop
+                // still reports through the same path.
+                let owned = live_runs
+                    .clone()
+                    .unwrap_or_else(|| std::sync::Arc::new(prism_core::runs::RunTracker::new()));
+                let runs = owned;
                 if let Some(tx) = &tx {
                     let _ = tx.send(Event::RunStatus("working".into()));
                 }
@@ -387,11 +422,11 @@ pub mod agent_job {
                     12,
                     &|_, _| false,
                     prism_core::agent::AgentStrategy::React,
-                    id,
+                    &id,
                     &observer,
                 );
                 if let Some(tx) = &tx {
-                    let row = runs.record(id);
+                    let row = runs.record(&id);
                     let _ = tx.send(Event::RunStatus(match row {
                         Some(row) if row.status == prism_core::runs::RunStatus::Done => "done".into(),
                         _ => "failed".into(),

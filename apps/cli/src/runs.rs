@@ -71,7 +71,11 @@ impl RunObserver for LoggingRunObserver {
 /// The host does not need settings to detach: the child process loads
 /// the same settings file the host would have used, so there is one
 /// place they come from.
-pub fn start_detached(task: &str, machine_id: Option<&str>) -> Result<String, String> {
+pub fn start_detached(
+    task: &str,
+    machine_id: Option<&str>,
+    workspace: Option<&str>,
+) -> Result<String, String> {
     if task.trim().is_empty() {
         return Err("nothing to run: the task is empty".to_string());
     }
@@ -90,12 +94,25 @@ pub fn start_detached(task: &str, machine_id: Option<&str>) -> Result<String, St
             return Err(format!("machine {} is not configured", machine.id));
         }
     }
+    // The workspace the run is scoped to: the flag wins, else the
+    // remembered one. An unusable path is refused here rather than
+    // silently running against a different tree than the record says.
+    let workspace = match workspace {
+        Some(dir) => {
+            let root = prism_core::workspace::open_root(dir)?;
+            Some(root)
+        }
+        None => host::load_workspace().map(|w| w.root),
+    };
     let id = store.next_id()?;
     let mut file = RunFile::new(id.clone(), task);
     file.machine = machine
         .as_ref()
         .map(|m| m.id.clone())
         .unwrap_or_else(String::new);
+    file.workspace = workspace
+        .map(|w| w.display().to_string())
+        .unwrap_or_default();
     file.log = store.log_path(&id).display().to_string();
     store.save(&file)?;
 
@@ -148,7 +165,14 @@ pub fn resume_run(id: &str) -> anyhow::Result<()> {
         anyhow::bail!("run {id} is already running as pid {}", file.pid.unwrap());
     }
     let settings = host::load_settings();
-    let workspace = std::env::current_dir()?;
+    // The recorded workspace wins over the cwd: a run resumed months
+    // later must still read the tree it was started against, not
+    // wherever the resuming shell happens to sit.
+    let workspace = if file.workspace.trim().is_empty() {
+        std::env::current_dir()?
+    } else {
+        std::path::PathBuf::from(file.workspace.trim())
+    };
     let book = machines::load_machine_book();
     let machine = if file.machine.is_empty() {
         None
@@ -454,4 +478,97 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
         .position(|a| a == flag)
         .and_then(|i| args.get(i + 1))
         .cloned()
+}
+
+// ---- the shared run list every panel shows -------------------------------
+
+/// Every detached run, oldest first. An unreadable store is an empty
+/// list rather than an error: a panel must still open on a host with
+/// no config directory.
+pub fn durable_runs() -> Vec<RunFile> {
+    match open_store() {
+        Ok(store) => store.list(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// What a durable row offers right now: stop it, read it, or forget it.
+/// Live rows (a window's own runs) offer nothing — the window owns them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowAction {
+    None,
+    Stop,
+    Attach,
+    Remove,
+}
+
+impl RowAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            RowAction::None => "",
+            RowAction::Stop => "stop",
+            RowAction::Attach => "attach",
+            RowAction::Remove => "remove",
+        }
+    }
+}
+
+pub fn row_action(file: &RunFile) -> RowAction {
+    if file.is_alive() {
+        RowAction::Stop
+    } else if file.status == RunStatus::Done {
+        RowAction::Attach
+    } else {
+        RowAction::Remove
+    }
+}
+
+/// Stop a run and return the one-line report a surface shows.
+pub fn stop_run_text(id: &str) -> Result<String, String> {
+    let store = open_store()?;
+    let file = prism_core::runs::stop_run(&store, id)?;
+    Ok(format!("stopped {} — {}", file.id, file.task))
+}
+
+/// Forget a finished run's record (its log stays on disk).
+pub fn remove_run_text(id: &str) -> Result<String, String> {
+    let store = open_store()?;
+    let file = store.load(id)?;
+    if file.is_alive() {
+        return Err(format!(
+            "run {id} is still running (pid {:?}) — stop it first",
+            file.pid
+        ));
+    }
+    store.remove(id)?;
+    Ok(format!("removed run {id}"))
+}
+
+/// Read a run's log back as text, for a surface that shows it in its
+/// own transcript. The last 200 lines are enough to see where a run is
+/// without flooding the panel.
+pub fn attach_text(id: &str) -> Result<Vec<String>, String> {
+    let store = open_store()?;
+    let file = store.load(id)?;
+    let path = log_path_of(&store, &file);
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<String> = text.lines().map(String::from).collect();
+    let shown = lines.len().min(200);
+    lines = lines.split_off(lines.len() - shown);
+    if lines.len() < shown {
+        lines.insert(
+            0,
+            format!("… {} earlier line(s) in {}", shown - lines.len(), path.display()),
+        );
+    }
+    Ok(lines)
+}
+
+/// The log a run writes to: the recorded path, else the store's own.
+pub fn log_path_of(store: &RunStore, file: &RunFile) -> std::path::PathBuf {
+    if file.log.trim().is_empty() {
+        store.log_path(&file.id)
+    } else {
+        std::path::PathBuf::from(&file.log)
+    }
 }

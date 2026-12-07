@@ -1294,3 +1294,182 @@ fn local_base_url_command_persists() {
     type_line(&mut app, &tx, "/local off");
     assert!(app.settings.local_base_url.is_empty());
 }
+
+// ---- workspace, run list, machines ----------------------------------------
+
+/// A workspace the tests can read and write: a temp dir with one file,
+/// opened through the command so settings remember it.
+fn open_workspace(app: &mut App, tx: &mpsc::Sender<Event>, path: &std::path::Path) {
+    type_line(app, tx, &format!("/workspace {}", path.display()));
+    assert!(
+        app.workspace.is_some(),
+        "the workspace should be open after /workspace"
+    );
+}
+
+#[test]
+fn workspace_opens_scopes_and_persists() {
+    let (_g, dir, mut app, tx) = fresh_app("workspace");
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+    open_workspace(&mut app, &tx, &root);
+    // The root lives in settings, so every host (and every later run)
+    // is scoped to the same folder.
+    assert_eq!(
+        host::load_settings().workspace_root(),
+        Some(root.clone()),
+        "the workspace must persist"
+    );
+    // A run scoped here is the run the record keeps.
+    type_line(&mut app, &tx, "/workspace off");
+    assert!(app.workspace.is_none());
+    assert!(app.settings.workspace.is_empty());
+    // A path that is not a directory is refused, not silently ignored.
+    type_line(&mut app, &tx, "/workspace /definitely/not/here");
+    assert!(app.workspace.is_none());
+}
+
+#[test]
+fn the_tree_lists_the_workspace_and_opens_a_file() {
+    let (_g, dir, mut app, tx) = fresh_app("tree");
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("notes.md"), "line one\nline two\n").unwrap();
+    open_workspace(&mut app, &tx, &root);
+
+    type_line(&mut app, &tx, "/tree");
+    assert_eq!(app.mode, Mode::Tree, "/tree takes the keyboard");
+    let rows = app.tree.as_ref().unwrap().rows.len();
+    assert!(rows >= 1, "the file should be listed");
+    // Enter opens the selected row, and Esc returns to the tree.
+    app.handle_key(enter(), &tx);
+    assert_eq!(app.mode, Mode::File);
+    assert_eq!(app.file_view.as_ref().unwrap().rel, "notes.md");
+    app.handle_key(
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &tx,
+    );
+    assert_eq!(app.mode, Mode::Tree, "Esc returns to the tree");
+}
+
+#[test]
+fn editing_a_file_changes_the_buffer_and_saving_writes_it() {
+    let (_g, dir, mut app, tx) = fresh_app("edit");
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("notes.md"), "first\n").unwrap();
+    open_workspace(&mut app, &tx, &root);
+    type_line(&mut app, &tx, "/open notes.md");
+    type_line(&mut app, &tx, "/edit");
+
+    let view = app.file_view.as_mut().unwrap();
+    assert!(view.editing);
+    // Typing joins the cursor's line; Enter adds a line below it.
+    app.handle_key(key('X'), &tx);
+    app.handle_key(enter(), &tx);
+    app.handle_key(key('Y'), &tx);
+    let lines = app.file_view.as_ref().unwrap().lines.clone();
+    assert_eq!(lines, vec!["firstX".to_string(), "Y".to_string()]);
+    assert!(app.file_view.as_ref().unwrap().dirty);
+
+    // Backspace eats a character first: the line the cursor is on loses
+    // its last character, and the empty line stays behind it.
+    app.handle_key(
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+        &tx,
+    );
+    assert_eq!(
+        app.file_view.as_ref().unwrap().lines,
+        vec!["firstX".to_string(), String::new()]
+    );
+    // A second Backspace has nothing left on the line, so it joins the
+    // one above instead of deleting a line.
+    app.handle_key(
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+        &tx,
+    );
+    let joined = app.file_view.as_ref().unwrap().lines.clone();
+    assert_eq!(joined, vec!["firstX".to_string()]);
+
+    // While editing, a slash is text: Esc returns to read-only (keeping
+    // the buffer), and only then does "/save" run as a command.
+    app.handle_key(
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(!app.file_view.as_ref().unwrap().editing);
+    assert_eq!(
+        app.file_view.as_ref().unwrap().lines,
+        vec!["firstX".to_string()],
+        "leaving edit mode keeps the buffer"
+    );
+    type_line(&mut app, &tx, "/save");
+    let on_disk = std::fs::read_to_string(root.join("notes.md")).unwrap();
+    assert_eq!(on_disk, "firstX\n", "the write is the buffer, plus a newline");
+    assert!(!app.file_view.as_ref().unwrap().dirty, "saving clears dirty");
+}
+
+#[test]
+fn the_runs_panel_merges_live_and_durable_runs() {
+    let (_g, dir, mut app, tx) = fresh_app("runs-panel");
+    let store_dir = dir.path().join("runs");
+    std::env::set_var("PRISM_RUNS_DIR", &store_dir);
+    let store = prism_core::runs::RunStore::new(&store_dir);
+    let mut durable = prism_core::runs::RunFile::new("run-durable", "a detached task");
+    durable.status = prism_core::runs::RunStatus::Done;
+    durable.detail = Some("the answer".into());
+    store.save(&durable).unwrap();
+
+    // This window's own run is in the tracker; the other one is not.
+    let live_id = format!("run-{}", app.run_seq + 1);
+    app.runs
+        .update(&live_id, prism_core::runs::RunUpdate::working("a live task", 1))
+        .unwrap();
+
+    type_line(&mut app, &tx, "/runs");
+    assert_eq!(app.mode, Mode::Runs);
+    let panel = app.runs_panel.as_ref().unwrap();
+    let ids: Vec<&str> = panel.rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec![live_id.as_str(), "run-durable"]);
+    let (live, durable_row) = (&panel.rows[0], &panel.rows[1]);
+    assert!(!live.detached && live.status == "working");
+    assert!(durable_row.detached && durable_row.status == "done");
+    assert_eq!(durable_row.action.label(), "attach", "a finished run is read");
+    assert_eq!(durable_row.detail, "the answer");
+}
+
+#[test]
+fn machine_selection_names_a_book_entry_and_falls_back_to_here() {
+    let (_g, dir, mut app, tx) = fresh_app("machines");
+    let book_path = dir.path().join("machines.json");
+    std::env::set_var("PRISM_MACHINES_FILE", &book_path);
+    let mut machine = prism_core::machines::Machine::new(
+        "gpu",
+        "box.local",
+        "http://127.0.0.1:11434/v1",
+    );
+    machine.label = "GPU box".into();
+    let mut book = prism_core::machines::MachineBook::new();
+    book.upsert(machine);
+    prism_core::machines::save_machine_book(&book).unwrap();
+
+    type_line(&mut app, &tx, "/machine gpu");
+    assert_eq!(app.machine_id, "gpu");
+    assert_eq!(app.selected_machine().unwrap().host, "box.local");
+    // An unknown id keeps running here rather than pointing elsewhere.
+    type_line(&mut app, &tx, "/machine ghost");
+    assert_eq!(app.machine_id, "gpu", "an unknown id does not change the selection");
+    type_line(&mut app, &tx, "/machine local");
+    assert!(app.machine_id.is_empty());
+    assert!(app.selected_machine().is_none());
+}
+
+#[test]
+fn help_lists_the_workspace_and_run_commands() {
+    let text = prism_cli::ui::HELP_LINES.join("\n");
+    for needle in ["/workspace", "/tree", "/runs", "/detach", "/machine", "/attach"] {
+        assert!(text.contains(needle), "missing {needle}");
+    }
+}

@@ -24,6 +24,8 @@ pub const HELP_LINES: &[&str] = &[
     "mcp: ~/.config/prism/mcp.json (PRISM_MCP_CONFIG overrides) — \"mcpServers\" registers stdio servers as mcp__server__tool in every agent run · /mcp reports what connects · /mcp panel monitors servers and calls any tool with JSON args",
     "subagents: /agents lists the core registry (explore, security-review, bugbot, ci-investigation, browser-use, shell-ops) plus \"subagents\" entries in mcp.json · /agents spawn <name> <task> runs one in the background with its forced model and clamped tools",
     "keys: Enter send · Esc stop/clear · Ctrl+F search (n/N navigate) · PgUp/PgDn scroll · Ctrl+T thinking · Alt+N new chat · Alt+P/K pick chat · Alt+O open · Alt+M mode · Ctrl+U clear input · Ctrl+W del word · Ctrl+C quit",
+    "workspace: /workspace <dir>|show|off scopes the agent's file tools and the IDE panels to one folder · /tree lists it · /open <rel> reads a file · e edits · Ctrl+S saves (remembered in settings, shared with the desktop)",
+    "runs + machines: /runs lists every run (this window's plus the detached ones the CLI and the desktop share) · ⏎ on a row stops / attaches / removes it · /detach <task> hands a run to its own process so it outlives this window · /attach <id> reads a run's log · /run-stop <id> · /run-rm <id> · /machine [<id>|local] picks where new runs execute · /machines lists the SSH book",
     "plugins: /snippets.list · /snippets.add <trigger> <body> · /memory.save <type> <scope> <text> · /memory.read [day] · /memory.search <q> · /ponytail.mode <off|lite|full|ultra> · /planning.plan|plans|read|link|spec|done · /usage.show · /skills.list",
 ];
 
@@ -45,14 +47,22 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     ])
     .split(outer[0]);
 
-    if app.mcp_panel.is_some() {
-        draw_mcp_panel(f, app, outer[0]);
-    } else if app.research_panel.is_some() {
-        draw_research_panel(f, app, outer[0]);
-    } else {
-        draw_conversations(f, app, panes[0]);
-        draw_timeline(f, app, panes[1]);
-        draw_details(f, app, panes[2]);
+    // The panel that owns the keyboard is the panel that is shown. The
+    // mode is the owner, not which Option happens to be populated: the
+    // file tree stays open behind an open file, so Esc can return to it.
+    match app.mode {
+        Mode::Mcp if app.mcp_panel.is_some() => draw_mcp_panel(f, app, outer[0]),
+        Mode::Research if app.research_panel.is_some() => {
+            draw_research_panel(f, app, outer[0])
+        }
+        Mode::Tree if app.tree.is_some() => draw_tree(f, app, outer[0]),
+        Mode::File if app.file_view.is_some() => draw_file(f, app, outer[0]),
+        Mode::Runs if app.runs_panel.is_some() => draw_runs(f, app, outer[0]),
+        _ => {
+            draw_conversations(f, app, panes[0]);
+            draw_timeline(f, app, panes[1]);
+            draw_details(f, app, panes[2]);
+        }
     }
     draw_composer(f, app, outer[1]);
     draw_status(f, app, outer[2]);
@@ -67,7 +77,11 @@ fn draw_research_panel(f: &mut Frame, app: &App, area: Rect) {
     let title = format!(
         " {} {} ",
         panel.title,
-        if panel.busy { "· running" } else { "· Esc closes" }
+        if panel.busy {
+            "· running"
+        } else {
+            "· Esc closes"
+        }
     );
     let hint = "↑/↓ scroll · PgUp/PgDn page · Esc/q close";
     let block = Block::new()
@@ -625,7 +639,24 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         Mode::Search => "SEARCH · ",
         Mode::Mcp => "MCP · ",
         Mode::Research => "RESEARCH · ",
+        Mode::Tree => "TREE · ",
+        Mode::File => "FILE · ",
+        Mode::Runs => "RUNS · ",
     };
+    // The scope line follows the workspace, so a run's file tools can
+    // be traced to the folder they were scoped against.
+    let scope = app
+        .workspace
+        .as_ref()
+        .map(|ws| {
+            let name = ws
+                .root
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| ws.root.display().to_string());
+            format!(" · {}", name)
+        })
+        .unwrap_or_default();
     let im = app.imode;
     let t = im.traits();
     // Show the blend when there is one: "Chat + Agent" is a different
@@ -642,6 +673,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     let line = RtLine::from(vec![
         Span::styled(format!(" {mode}"), Style::new().fg(Color::Magenta)),
         Span::styled(badge, Style::new().fg(Color::Cyan)),
+        Span::styled(scope, Style::new().fg(Color::Blue)),
         Span::styled(
             truncate(&app.status, area.width.saturating_sub(4) as usize),
             Style::new().fg(Color::Gray),
@@ -706,4 +738,195 @@ fn push_wrapped(lines: &mut Vec<RtLine<'static>>, wrapped: &[String], style: Sty
     for l in wrapped {
         lines.push(RtLine::from(Span::styled(l.clone(), style)));
     }
+}
+
+/// The workspace file tree: indented rows, the selected one marked,
+/// directories first (the core's listing already orders them).
+fn draw_tree(f: &mut Frame, app: &App, area: Rect) {
+    let Some(panel) = &app.tree else {
+        return;
+    };
+    let root = app
+        .workspace
+        .as_ref()
+        .map(|ws| ws.topic())
+        .unwrap_or_else(|| "workspace".into());
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .title(Span::styled(
+            format!(" {root} "),
+            Style::new().fg(Color::Cyan),
+        ))
+        .title_bottom(Span::styled(
+            "↑/↓ move · ⏎ open · r rescan · Esc close",
+            Style::new().fg(Color::DarkGray),
+        ));
+    let height = area.height.saturating_sub(2) as usize;
+    let start = panel.selected.saturating_sub(height.saturating_sub(1) / 2);
+    let items: Vec<ListItem> = panel
+        .rows
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(height.max(1))
+        .map(|(i, entry)| {
+            let indent = "  ".repeat(entry.depth);
+            let marker = if entry.is_dir { "▸" } else { " " };
+            let text = format!("{indent}{marker} {}", entry.rel);
+            let style = if i == panel.selected {
+                Style::new().fg(Color::Black).bg(Color::Cyan)
+            } else if entry.is_dir {
+                Style::new().fg(Color::Blue)
+            } else {
+                Style::new().fg(Color::Gray)
+            };
+            ListItem::new(RtLine::from(Span::styled(text, style)))
+        })
+        .collect();
+    let list = List::new(items).block(block);
+    f.render_widget(list, area);
+}
+
+/// One open workspace file: the buffer with line numbers, and the
+/// editing line marked while in edit mode.
+fn draw_file(f: &mut Frame, app: &App, area: Rect) {
+    let Some(view) = &app.file_view else {
+        return;
+    };
+    let mode = if view.editing { "edit" } else { "view" };
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .title(Span::styled(
+            format!(" {} · {mode} ", view.title()),
+            Style::new().fg(if view.dirty {
+                Color::Yellow
+            } else {
+                Color::Cyan
+            }),
+        ))
+        .title_bottom(Span::styled(
+            if view.editing {
+                "type to edit the cursor line · ⏎ new line · ⌫ delete · Ctrl+S save · Esc read-only"
+            } else {
+                "↑/↓ scroll · e edit · Esc close"
+            },
+            Style::new().fg(Color::DarkGray),
+        ));
+    let height = area.height.saturating_sub(2) as usize;
+    let start = if view.editing {
+        view.cursor_line.saturating_sub(height / 2)
+    } else {
+        view.scroll
+    };
+    let lines: Vec<RtLine> = view
+        .lines
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(height.max(1))
+        .map(|(i, line)| {
+            let selected = view.editing && i == view.cursor_line;
+            let number = Span::styled(format!("{:>4} ", i + 1), Style::new().fg(Color::DarkGray));
+            let body = Span::styled(
+                line.clone(),
+                if selected {
+                    Style::new().fg(Color::Black).bg(Color::Cyan)
+                } else {
+                    Style::new().fg(Color::Gray)
+                },
+            );
+            RtLine::from(vec![number, body])
+        })
+        .collect();
+    let paragraph = Paragraph::new(lines).block(block);
+    f.render_widget(paragraph, area);
+    if !view.status.is_empty() {
+        let status_area = Rect {
+            x: area.x + 1,
+            y: area.y + area.height.saturating_sub(1),
+            width: area.width.saturating_sub(2),
+            height: 1,
+        };
+        let status = Paragraph::new(RtLine::from(Span::styled(
+            view.status.clone(),
+            Style::new().fg(Color::DarkGray),
+        )));
+        f.render_widget(status, status_area);
+    }
+}
+
+/// The run list: this window's runs plus the durable ones other hosts
+/// (the CLI, the desktop) started, each with the one action it offers.
+fn draw_runs(f: &mut Frame, app: &App, area: Rect) {
+    let Some(panel) = &app.runs_panel else {
+        return;
+    };
+    let machine = if app.machine_id.is_empty() {
+        "this machine".to_string()
+    } else {
+        app.machine_id.clone()
+    };
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .title(Span::styled(
+            format!(" runs · new runs execute on {machine} "),
+            Style::new().fg(Color::Cyan),
+        ))
+        .title_bottom(Span::styled(
+            "↑/↓ move · ⏎ act · r refresh · Esc close",
+            Style::new().fg(Color::DarkGray),
+        ));
+    let height = area.height.saturating_sub(2) as usize;
+    let items: Vec<ListItem> = if panel.rows.is_empty() {
+        vec![ListItem::new(RtLine::from(Span::styled(
+            "no runs — /agent <task> here, /detach <task> for one that outlives this window",
+            Style::new().fg(Color::DarkGray),
+        )))]
+    } else {
+        panel
+            .rows
+            .iter()
+            .enumerate()
+            .take(height.max(1))
+            .map(|(i, row)| {
+                let action = if row.action.label().is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", row.action.label())
+                };
+                let text = format!(
+                    "{:<8} step {:<3} {}{} — {}",
+                    row.status,
+                    row.step,
+                    if row.detached { "detached " } else { "live " },
+                    action,
+                    row.task
+                );
+                let style = if i == panel.selected {
+                    Style::new().fg(Color::Black).bg(Color::Cyan)
+                } else {
+                    let color = match row.status.as_str() {
+                        "blocked" => Color::Yellow,
+                        "done" => Color::Green,
+                        _ => Color::Gray,
+                    };
+                    Style::new().fg(color)
+                };
+                let detail = if row.detail.is_empty() {
+                    RtLine::from(Span::styled(text, style))
+                } else {
+                    RtLine::from(vec![
+                        Span::styled(text, style),
+                        Span::styled(
+                            format!("  {}", row.detail),
+                            Style::new().fg(Color::DarkGray),
+                        ),
+                    ])
+                };
+                ListItem::new(detail)
+            })
+            .collect()
+    };
+    let list = List::new(items).block(block);
+    f.render_widget(list, area);
 }

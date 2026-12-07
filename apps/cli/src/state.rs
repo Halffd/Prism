@@ -40,6 +40,149 @@ pub enum Mode {
     Mcp,
     /// The in-app research panel (web / deep / multi / council / debate).
     Research,
+    /// The workspace file tree (the CLI's IDE surface).
+    Tree,
+    /// One open workspace file: view, or edit with a save.
+    File,
+    /// The run list: live runs plus the durable ones other hosts started.
+    Runs,
+}
+
+/// The workspace file tree: the bounded listing the core returns plus
+/// the row the keyboard is on.
+#[derive(Debug, Clone)]
+pub struct TreePanel {
+    pub rows: Vec<prism_core::workspace::FileEntry>,
+    pub selected: usize,
+}
+
+/// One open workspace file. Editing is line-based: the buffer is the
+/// file's lines, `dirty` marks unsaved edits, and the status line names
+/// what the last key did.
+#[derive(Debug, Clone)]
+pub struct FileView {
+    pub rel: String,
+    pub lines: Vec<String>,
+    pub scroll: usize,
+    pub editing: bool,
+    pub dirty: bool,
+    /// The line the keyboard is on while editing (Up/Down move it).
+    pub cursor_line: usize,
+    pub status: String,
+}
+
+impl FileView {
+    /// Read `rel` from the workspace into a view. Non-UTF-8 and
+    /// oversized files refuse rather than corrupting the buffer.
+    pub fn open(ws: &prism_core::workspace::Workspace, rel: &str) -> Result<Self, String> {
+        let text = ws.read_file(rel)?;
+        let lines = if text.is_empty() {
+            Vec::new()
+        } else {
+            text.lines().map(String::from).collect()
+        };
+        Ok(FileView {
+            rel: rel.to_string(),
+            lines,
+            scroll: 0,
+            editing: false,
+            dirty: false,
+            cursor_line: 0,
+            status: format!("{} lines · read-only", text.lines().count()),
+        })
+    }
+
+    pub fn title(&self) -> String {
+        format!(" {}{} ", self.rel, if self.dirty { " *" } else { "" })
+    }
+
+    /// The buffer back to text. A trailing newline is what an editor
+    /// leaves behind, and dropping it would rewrite every file it
+    /// touches.
+    pub fn text(&self) -> String {
+        let mut out = self.lines.join("\n");
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out
+    }
+}
+
+/// One row of the run list: a live run this window started, or a
+/// durable one from the shared store.
+#[derive(Debug, Clone)]
+pub struct RunRowInfo {
+    pub id: String,
+    pub task: String,
+    pub status: String,
+    pub step: usize,
+    pub detail: String,
+    /// True when the row is durable (the store owns it), so Stop /
+    /// Attach / Remove apply.
+    pub detached: bool,
+    /// What the row's action does right now.
+    pub action: crate::runs::RowAction,
+}
+
+/// The run list panel: rows refreshed from the tracker and the store,
+/// plus the row the keyboard is on.
+#[derive(Debug, Clone)]
+pub struct RunsPanel {
+    pub rows: Vec<RunRowInfo>,
+    pub selected: usize,
+    pub status: String,
+}
+
+impl RunsPanel {
+    /// The rows as they stand now: this window's live runs first (in
+    /// start order), then the store's durable ones. A durable row the
+    /// tracker already knows is not repeated.
+    pub fn refresh(&mut self, tracker: &prism_core::runs::RunTracker) {
+        let mut rows: Vec<RunRowInfo> = tracker
+            .list()
+            .into_iter()
+            .map(|record| RunRowInfo {
+                id: record.id,
+                task: record.task,
+                status: record.status.label().to_string(),
+                step: record.step,
+                detail: record
+                    .blocked_on
+                    .map(|gate| format!("{} {}", gate.tool, gate.input))
+                    .or(record.detail)
+                    .unwrap_or_default(),
+                detached: false,
+                action: crate::runs::RowAction::None,
+            })
+            .collect();
+        let live: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+        for file in crate::runs::durable_runs() {
+            if live.contains(&file.id) {
+                continue;
+            }
+            let detail = match (&file.blocked_on, &file.detail) {
+                (Some(gate), _) => format!("{} {}", gate.tool, gate.input),
+                (None, Some(detail)) => detail.clone(),
+                (None, None) => match file.pid {
+                    Some(pid) => format!("pid {pid}"),
+                    None => String::new(),
+                },
+            };
+            rows.push(RunRowInfo {
+                id: file.id.clone(),
+                task: file.task.clone(),
+                status: file.status.label().to_string(),
+                step: file.step,
+                detail,
+                detached: true,
+                action: crate::runs::row_action(&file),
+            });
+        }
+        if self.selected >= rows.len() {
+            self.selected = rows.len().saturating_sub(1);
+        }
+        self.rows = rows;
+    }
 }
 
 /// The in-app MCP panel: every tool the configured servers advertise,
@@ -175,10 +318,31 @@ pub struct App {
     pub research_panel: Option<ResearchPanel>,
     /// Session-scoped retrieval over local files (`/rag`).
     pub rag: prism_core::rag::RagStore,
+    /// The workspace root the agent's file tools and the IDE panels are
+    /// scoped to; `None` = the working directory.
+    pub workspace: Option<prism_core::workspace::Workspace>,
+    /// The workspace file-tree panel (`/tree`).
+    pub tree: Option<TreePanel>,
+    /// The open workspace file (`/open <rel>`), viewed or edited.
+    pub file_view: Option<FileView>,
+    /// The run-list panel (`/runs`): this window's runs plus the
+    /// durable ones the CLI and the desktop share.
+    pub runs_panel: Option<RunsPanel>,
+    /// The machine new runs execute on: "" = this machine, else a
+    /// machine id from the book.
+    pub machine_id: String,
+    /// The live run tracker: one row per run this window started, in
+    /// start order. Shared with the loop's thread, which writes to it.
+    pub runs: std::sync::Arc<prism_core::runs::RunTracker>,
+    /// Run ids handed out in order, so a run list is ordered.
+    pub run_seq: usize,
 }
 
 impl App {
     pub fn new(settings: prism_core::settings::Settings) -> Self {
+        // Read the remembered workspace before `settings` moves into
+        // the App: the scope is decided once, at start.
+        let stored_workspace = settings.workspace_root();
         let mut app = App {
             settings,
             plugins: prism_core::plugins::Registry::with_defaults(),
@@ -230,7 +394,28 @@ impl App {
             mcp_panel: None,
             research_panel: None,
             rag: prism_core::rag::RagStore::new(),
+            workspace: None,
+            tree: None,
+            file_view: None,
+            runs_panel: None,
+            machine_id: String::new(),
+            runs: std::sync::Arc::new(prism_core::runs::RunTracker::new()),
+            run_seq: 0,
         };
+        // The workspace is remembered in settings, so a restart keeps
+        // the same scope the previous session had. A stored root that
+        // has since vanished falls back to the working directory with
+        // a note rather than failing the whole start.
+        if let Some(root) = stored_workspace {
+            if root.is_dir() {
+                app.workspace = Some(prism_core::workspace::Workspace { root });
+            } else {
+                app.status = format!(
+                    "workspace {} is gone — using the working directory",
+                    root.display()
+                );
+            }
+        }
         // Resume the requested conversation (`prism resume [id]` sets
         // the env var), else the most recent one so a restart keeps
         // working.
@@ -256,6 +441,12 @@ impl App {
         let _pos = (0..total)
             .find(|&i| app.provider_id_at(i).as_deref() == Some(app.settings.provider.as_str()))
             .unwrap_or(0);
+        // A machine already selected in the book keeps its selection:
+        // "this machine" is the safe reading of an id the book dropped.
+        let book = prism_core::machines::load_machine_book();
+        if !book.active.is_empty() {
+            app.machine_id = book.active.clone();
+        }
         app.status = format!(
             "ready · {} · {}",
             app.settings.provider,
@@ -1179,13 +1370,33 @@ impl App {
                 } else if self.streaming.is_some() {
                     self.push_message("system", "wait for the chat stream to finish");
                 } else {
-                    let root = host::config_dir()
-                        .and_then(|d| d.parent().map(|p| p.to_path_buf()))
+                    // The workspace root the file tools are scoped to:
+                    // the opened folder, else the working directory.
+                    let root = self
+                        .workspace
+                        .as_ref()
+                        .map(|ws| ws.root.clone())
                         .unwrap_or_else(|| std::path::PathBuf::from("."));
+                    let machine = self.selected_machine();
+                    if let Some(machine) = &machine {
+                        self.status = format!("agent running… on {}", machine.display());
+                    } else {
+                        self.status = "agent running…".into();
+                    }
                     self.last_agent_task = arg.clone();
                     self.agent_running = true;
-                    self.status = "agent running…".into();
-                    if let Err(e) = crate::chat::agent_job::spawn(&self.settings, &arg, root, tx) {
+                    self.run_seq += 1;
+                    let run_id = format!("run-{}", self.run_seq);
+                    let runs = self.runs.clone();
+                    if let Err(e) = crate::chat::agent_job::spawn_into(
+                        &self.settings,
+                        &arg,
+                        root,
+                        tx,
+                        Some(runs),
+                        run_id,
+                        machine,
+                    ) {
                         self.agent_running = false;
                         self.push_message("system", &e);
                     }
@@ -1193,9 +1404,15 @@ impl App {
             }
             "web" => {
                 if arg.is_empty() {
-                    self.push_message("system", "usage: /web <query> — web search in the research panel");
+                    self.push_message(
+                        "system",
+                        "usage: /web <query> — web search in the research panel",
+                    );
                 } else {
-                    self.open_research_busy(&format!("Web: {arg}"), &format!("searching for {arg}…"));
+                    self.open_research_busy(
+                        &format!("Web: {arg}"),
+                        &format!("searching for {arg}…"),
+                    );
                     let (ctx, crx) = std::sync::mpsc::channel();
                     host::spawn_search(self.settings.clone(), arg.clone(), 8, ctx);
                     deliver_research(tx, crx, |outcome| Event::Research {
@@ -1225,7 +1442,10 @@ impl App {
             }
             "multi" => {
                 if arg.is_empty() {
-                    self.push_message("system", "usage: /multi <prompt> — send one prompt to every configured provider");
+                    self.push_message(
+                        "system",
+                        "usage: /multi <prompt> — send one prompt to every configured provider",
+                    );
                 } else {
                     let targets = prism_core::ensemble::settings_targets(&self.settings, 4);
                     if targets.is_empty() {
@@ -1249,7 +1469,10 @@ impl App {
                 let first = it.next().unwrap_or("");
                 let (strategy, prompt) = match prism_core::ensemble::VotingStrategy::parse(first) {
                     Some(strategy) => (strategy, it.next().unwrap_or("").trim().to_string()),
-                    None => (prism_core::ensemble::VotingStrategy::SingleJudge, arg.clone()),
+                    None => (
+                        prism_core::ensemble::VotingStrategy::SingleJudge,
+                        arg.clone(),
+                    ),
                 };
                 if prompt.is_empty() {
                     self.push_message(
@@ -1274,7 +1497,9 @@ impl App {
                 let mut it = arg.splitn(2, char::is_whitespace);
                 let first = it.next().unwrap_or("");
                 let (turns, topic) = match first.parse::<usize>() {
-                    Ok(n) if (1..=12).contains(&n) => (n, it.next().unwrap_or("").trim().to_string()),
+                    Ok(n) if (1..=12).contains(&n) => {
+                        (n, it.next().unwrap_or("").trim().to_string())
+                    }
                     _ => (4, arg.clone()),
                 };
                 if topic.is_empty() {
@@ -1601,6 +1826,268 @@ impl App {
                     ),
                 }
             }
+            "workspace" => {
+                let sub = arg.split_whitespace().next().unwrap_or("show");
+                match sub {
+                    "show" => match &self.workspace {
+                        Some(ws) => {
+                            self.push_message("system", &ws.topic());
+                        }
+                        None => {
+                            let cwd = std::env::current_dir()
+                                .map(|d| d.display().to_string())
+                                .unwrap_or_else(|_| "the working directory".into());
+                            self.push_message(
+                                "system",
+                                &format!("workspace: unset — runs use {cwd}"),
+                            );
+                        }
+                    },
+                    "off" => {
+                        self.settings.workspace = String::new();
+                        self.workspace = None;
+                        self.persist_settings();
+                        self.tree = None;
+                        self.file_view = None;
+                        self.status = "workspace: unset".into();
+                        self.push_message(
+                            "system",
+                            "workspace: unset — runs use the working directory",
+                        );
+                    }
+                    dir => match host::open_workspace(dir) {
+                        Ok(ws) => {
+                            self.settings.workspace = ws.root.display().to_string();
+                            self.persist_settings();
+                            let topic = ws.topic();
+                            self.workspace = Some(ws);
+                            self.tree = None;
+                            self.file_view = None;
+                            self.status = format!("workspace: {topic}");
+                            self.push_message("system", &topic);
+                        }
+                        Err(e) => self.push_message("system", &format!("workspace: {e}")),
+                    },
+                }
+            }
+            "tree" => {
+                let Some(ws) = self.workspace.clone() else {
+                    self.push_message("system", "workspace: no root set — /workspace <dir> first");
+                    return;
+                };
+                match ws.list_files() {
+                    Ok(rows) => {
+                        let count = rows.len();
+                        self.tree = Some(TreePanel { rows, selected: 0 });
+                        self.file_view = None;
+                        self.mode = Mode::Tree;
+                        self.status = format!("workspace: {count} entries · ⏎ open · Esc close");
+                    }
+                    Err(e) => self.push_message("system", &format!("workspace: {e}")),
+                }
+            }
+            "open" => {
+                let Some(ws) = self.workspace.clone() else {
+                    self.push_message("system", "workspace: no root set — /workspace <dir> first");
+                    return;
+                };
+                if arg.trim().is_empty() {
+                    self.push_message("system", "usage: /open <workspace-relative path>");
+                    return;
+                }
+                self.open_file(&ws, arg.trim());
+            }
+            "edit" => {
+                let Some(view) = self.file_view.as_mut() else {
+                    self.push_message("system", "edit: no open file — /open <rel> first");
+                    return;
+                };
+                view.editing = !view.editing;
+                view.status = if view.editing {
+                    "editing · Ctrl+S save · Esc back to read-only".into()
+                } else {
+                    "read-only".into()
+                };
+                self.mode = Mode::File;
+            }
+            "save" => {
+                let Some(ws) = self.workspace.clone() else {
+                    self.push_message("system", "save: no workspace open");
+                    return;
+                };
+                let Some(view) = self.file_view.clone() else {
+                    self.push_message("system", "save: no open file");
+                    return;
+                };
+                match ws.write_file(&view.rel, &view.text()) {
+                    Ok(()) => {
+                        if let Some(view) = self.file_view.as_mut() {
+                            view.dirty = false;
+                            view.status =
+                                format!("saved {} ({} lines)", view.rel, view.lines.len());
+                        }
+                        self.status = format!("workspace: saved {}", view.rel);
+                    }
+                    Err(e) => {
+                        if let Some(view) = self.file_view.as_mut() {
+                            view.status = format!("save failed: {e}");
+                        }
+                        self.status = format!("workspace: save failed — {e}");
+                    }
+                }
+            }
+            "machine" => {
+                let sub = arg.split_whitespace().next().unwrap_or("show");
+                match sub {
+                    "show" | "" => {
+                        let book = prism_core::machines::load_machine_book();
+                        let active = if self.machine_id.is_empty() {
+                            "this machine".to_string()
+                        } else {
+                            self.machine_id.clone()
+                        };
+                        self.push_message(
+                            "system",
+                            &format!("machine: {active} ({} in the book)", book.machines.len()),
+                        );
+                    }
+                    "local" | "this" | "none" => {
+                        self.machine_id = String::new();
+                        self.status = "machine: this machine".into();
+                        self.push_message("system", "machine: runs execute here");
+                    }
+                    id => {
+                        let book = prism_core::machines::load_machine_book();
+                        let Some(machine) = book.find(id) else {
+                            self.push_message(
+                                "system",
+                                &&format!("machine: no machine with id {id} — /machines lists them"),
+                            );
+                            return;
+                        };
+                        if !machine.is_ready() {
+                            self.push_message(
+                                "system",
+                                &&format!("machine: {} is not configured", machine.id),
+                            );
+                            return;
+                        }
+                        self.machine_id = machine.id.clone();
+                        let label = machine.display().to_string();
+                        self.status = format!("machine: {label}");
+                        self.push_message(
+                            "system",
+                            &&format!("machine: runs execute on {label} ({})", machine.target()),
+                        );
+                    }
+                }
+            }
+            "machines" => {
+                let book = prism_core::machines::load_machine_book();
+                if book.machines.is_empty() {
+                    self.push_message(
+                        "system",
+                        "machines: none — prism machines add <id> <host> <base-url>",
+                    );
+                } else {
+                    for machine in &book.machines {
+                        let mark = if self.machine_id == machine.id {
+                            "*"
+                        } else {
+                            " "
+                        };
+                        self.push_message(
+                            "system",
+                            &format!(
+                                "{mark} {:<16} {:<24} {}",
+                                machine.id,
+                                machine.target(),
+                                machine.base_url
+                            ),
+                        );
+                    }
+                }
+            }
+            "detach" => {
+                if arg.trim().is_empty() {
+                    self.push_message(
+                        "system",
+                        "usage: /detach <task> — run it in its own process",
+                    );
+                    return;
+                }
+                let machine = if self.machine_id.is_empty() {
+                    None
+                } else {
+                    Some(self.machine_id.as_str())
+                };
+                let workspace = self
+                    .workspace
+                    .as_ref()
+                    .map(|ws| ws.root.display().to_string());
+                match crate::runs::start_detached(arg.trim(), machine, workspace.as_deref()) {
+                    Ok(id) => {
+                        self.push_message(
+                            "system",
+                            &format!("detached run {id} — /runs to watch, /attach {id} to read"),
+                        );
+                        self.status = format!("detached {id}");
+                        if self.runs_panel.is_none() {
+                            self.runs_panel = Some(RunsPanel {
+                                rows: Vec::new(),
+                                selected: 0,
+                                status: String::new(),
+                            });
+                        }
+                    }
+                    Err(e) => self.push_message("system", &format!("detach: {e}")),
+                }
+            }
+            "runs" => {
+                let mut panel = self.runs_panel.take().unwrap_or(RunsPanel {
+                    rows: Vec::new(),
+                    selected: 0,
+                    status: String::new(),
+                });
+                panel.refresh(&self.runs);
+                let rows = panel.rows.len();
+                self.runs_panel = Some(panel);
+                self.mode = Mode::Runs;
+                self.status = format!("runs: {rows} · ⏎ action · Esc close");
+            }
+            "attach" => {
+                if arg.trim().is_empty() {
+                    self.push_message("system", "usage: /attach <run-id>");
+                    return;
+                }
+                match crate::runs::attach_text(arg.trim()) {
+                    Ok(lines) => {
+                        self.push_message("system", &format!("run {} — log:", arg.trim()));
+                        for line in &lines {
+                            self.push_message("system", &format!("  {line}"));
+                        }
+                    }
+                    Err(e) => self.push_message("system", &format!("attach: {e}")),
+                }
+            }
+            "run-stop" => match crate::runs::stop_run_text(arg.trim()) {
+                Ok(line) => {
+                    self.push_message("system", &line);
+                    if let Some(panel) = self.runs_panel.as_mut() {
+                        panel.refresh(&self.runs);
+                    }
+                }
+                Err(e) => self.push_message("system", &format!("run-stop: {e}")),
+            },
+            "run-rm" => match crate::runs::remove_run_text(arg.trim()) {
+                Ok(line) => {
+                    self.push_message("system", &line);
+                    if let Some(panel) = self.runs_panel.as_mut() {
+                        panel.refresh(&self.runs);
+                    }
+                }
+                Err(e) => self.push_message("system", &format!("run-rm: {e}")),
+            },
             "rag" => {
                 let sub = arg.split_whitespace().next().unwrap_or("");
                 match sub {
@@ -1995,6 +2482,185 @@ impl App {
             (_, KeyCode::Char('c'), true, _) => {
                 self.quit = true;
             }
+            // ---- the workspace file tree ----
+            (Mode::Tree, KeyCode::Esc | KeyCode::Char('q'), _, _) => {
+                self.tree = None;
+                self.mode = Mode::Normal;
+                self.status = "ready".into();
+            }
+            (Mode::Tree, KeyCode::Up, false, false) => {
+                if let Some(panel) = self.tree.as_mut() {
+                    panel.selected = panel.selected.saturating_sub(1);
+                }
+            }
+            (Mode::Tree, KeyCode::Down, false, false) => {
+                if let Some(panel) = self.tree.as_mut() {
+                    if panel.selected + 1 < panel.rows.len() {
+                        panel.selected += 1;
+                    }
+                }
+            }
+            (Mode::Tree, KeyCode::PageUp, _, _) => {
+                if let Some(panel) = self.tree.as_mut() {
+                    panel.selected = panel.selected.saturating_sub(10);
+                }
+            }
+            (Mode::Tree, KeyCode::PageDown, _, _) => {
+                if let Some(panel) = self.tree.as_mut() {
+                    panel.selected = (panel.selected + 10).min(panel.rows.len().saturating_sub(1));
+                }
+            }
+            (Mode::Tree, KeyCode::Enter, _, _) => {
+                let Some(ws) = self.workspace.clone() else {
+                    return;
+                };
+                let Some(panel) = self.tree.as_ref() else {
+                    return;
+                };
+                let Some(entry) = panel.rows.get(panel.selected) else {
+                    return;
+                };
+                // A directory is not an openable file: the tree is
+                // bounded, so the note says what to do instead.
+                if entry.is_dir {
+                    self.status = format!("workspace: {} is a directory", entry.rel);
+                    return;
+                }
+                let rel = entry.rel.clone();
+                self.open_file(&ws, &rel);
+            }
+            (Mode::Tree, KeyCode::Char('r'), false, false) => {
+                let Some(ws) = self.workspace.clone() else {
+                    return;
+                };
+                match ws.list_files() {
+                    Ok(rows) => {
+                        let count = rows.len();
+                        if let Some(panel) = self.tree.as_mut() {
+                            panel.rows = rows;
+                            panel.selected = panel.selected.min(count.saturating_sub(1));
+                        }
+                        self.status = format!("workspace: {count} entries");
+                    }
+                    Err(e) => self.status = format!("workspace: {e}"),
+                }
+            }
+            // ---- one open file (view or edit) ----
+            (Mode::File, KeyCode::Esc, _, _) => {
+                if let Some(view) = self.file_view.as_mut() {
+                    if view.editing {
+                        view.editing = false;
+                        view.status = "read-only (edits kept in the buffer)".into();
+                        return;
+                    }
+                }
+                self.file_view = None;
+                self.mode = if self.tree.is_some() {
+                    Mode::Tree
+                } else {
+                    Mode::Normal
+                };
+                self.status = "ready".into();
+            }
+            (Mode::File, KeyCode::Char('s'), _, true) => {
+                self.run_command("/save", tx);
+            }
+            (Mode::File, KeyCode::Up, false, false) => {
+                if let Some(view) = self.file_view.as_mut() {
+                    if view.editing {
+                        view.cursor_line = view.cursor_line.saturating_sub(1);
+                    } else {
+                        view.scroll = view.scroll.saturating_sub(1);
+                    }
+                }
+            }
+            (Mode::File, KeyCode::Down, false, false) => {
+                if let Some(view) = self.file_view.as_mut() {
+                    if view.editing {
+                        if view.cursor_line + 1 < view.lines.len() {
+                            view.cursor_line += 1;
+                        }
+                    } else {
+                        view.scroll += 1;
+                    }
+                }
+            }
+            (Mode::File, KeyCode::PageUp, _, _) => {
+                if let Some(view) = self.file_view.as_mut() {
+                    view.scroll = view.scroll.saturating_sub(10);
+                }
+            }
+            (Mode::File, KeyCode::PageDown, _, _) => {
+                if let Some(view) = self.file_view.as_mut() {
+                    view.scroll += 10;
+                }
+            }
+            // ---- the run list ----
+            (Mode::Runs, KeyCode::Esc | KeyCode::Char('q'), _, _) => {
+                self.runs_panel = None;
+                self.mode = Mode::Normal;
+                self.status = "ready".into();
+            }
+            (Mode::Runs, KeyCode::Up, false, false) => {
+                if let Some(panel) = self.runs_panel.as_mut() {
+                    panel.selected = panel.selected.saturating_sub(1);
+                }
+            }
+            (Mode::Runs, KeyCode::Down, false, false) => {
+                if let Some(panel) = self.runs_panel.as_mut() {
+                    if panel.selected + 1 < panel.rows.len() {
+                        panel.selected += 1;
+                    }
+                }
+            }
+            (Mode::Runs, KeyCode::Char('r'), false, false) => {
+                if let Some(panel) = self.runs_panel.as_mut() {
+                    panel.refresh(&self.runs);
+                    let rows = panel.rows.len();
+                    panel.status = format!("refreshed · {rows} run(s)");
+                }
+            }
+            (Mode::Runs, KeyCode::Enter, _, _) => {
+                let Some(panel) = self.runs_panel.as_ref() else {
+                    return;
+                };
+                let Some(row) = panel.rows.get(panel.selected) else {
+                    return;
+                };
+                let id = row.id.clone();
+                match row.action {
+                    crate::runs::RowAction::Stop => match crate::runs::stop_run_text(&id) {
+                        Ok(line) => {
+                            self.status = line.clone();
+                            self.push_message("system", &line);
+                        }
+                        Err(e) => self.status = format!("run-stop: {e}"),
+                    },
+                    crate::runs::RowAction::Attach => match crate::runs::attach_text(&id) {
+                        Ok(lines) => {
+                            self.push_message("system", &format!("run {id} — log:"));
+                            for line in &lines {
+                                self.push_message("system", &format!("  {line}"));
+                            }
+                            self.status = format!("run {id} log");
+                        }
+                        Err(e) => self.status = format!("attach: {e}"),
+                    },
+                    crate::runs::RowAction::Remove => match crate::runs::remove_run_text(&id) {
+                        Ok(line) => {
+                            self.status = line.clone();
+                            self.push_message("system", &line);
+                        }
+                        Err(e) => self.status = format!("run-rm: {e}"),
+                    },
+                    crate::runs::RowAction::None => {
+                        self.status = format!("run {id} is this window's own");
+                    }
+                }
+                if let Some(panel) = self.runs_panel.as_mut() {
+                    panel.refresh(&self.runs);
+                }
+            }
             (Mode::Mcp, KeyCode::Esc, _, _) => {
                 let editing = self.mcp_panel.as_ref().map(|p| p.editing).unwrap_or(false);
                 if editing {
@@ -2130,24 +2796,49 @@ impl App {
                     self.history_pos = None;
                 }
             }
-            (Mode::Normal, KeyCode::Enter, _, false) => {
-                let text: String = self.input.iter().collect();
-                let text = text.trim().to_string();
-                self.input.clear();
-                self.cursor = 0;
-                self.history_pos = None;
-                if text.is_empty() {
-                    return;
-                }
-                self.history.push_back(text.clone());
-                if self.history.len() > 100 {
-                    self.history.pop_front();
-                }
-                if text.starts_with('/') {
-                    self.run_command(&text, tx);
+            (Mode::Normal, KeyCode::Enter, _, false) => self.submit_input(tx),
+            // ---- one open file (view or edit) ----
+            // View mode keeps the composer alive, so /open, /save and
+            // every other command still work while a file is open;
+            // edit mode hands the keyboard to the buffer instead.
+            (Mode::File, KeyCode::Char('e'), false, false)
+                if !self.file_view.as_ref().map(|v| v.editing).unwrap_or(false)
+                    && self.input.is_empty() =>
+            {
+                self.run_command("/edit", tx);
+            }
+            (Mode::File, KeyCode::Char(c), false, false) => {
+                let editing = self.file_view.as_ref().map(|v| v.editing).unwrap_or(false);
+                if editing {
+                    let Some(view) = self.file_view.as_mut() else { return };
+                    Self::edit_insert(view, c);
                 } else {
-                    self.send_message(&text, tx);
+                    self.insert_char(c);
                 }
+            }
+            (Mode::File, KeyCode::Backspace, false, _) => {
+                let editing = self.file_view.as_ref().map(|v| v.editing).unwrap_or(false);
+                if editing {
+                    let Some(view) = self.file_view.as_mut() else { return };
+                    Self::edit_backspace(view);
+                } else {
+                    self.pop_char();
+                }
+            }
+            (Mode::File, KeyCode::Enter, _, false) => {
+                let editing = self.file_view.as_ref().map(|v| v.editing).unwrap_or(false);
+                if editing {
+                    let Some(view) = self.file_view.as_mut() else { return };
+                    Self::edit_split(view);
+                } else {
+                    self.submit_input(tx);
+                }
+            }
+            (Mode::File, KeyCode::Left, false, _) => {
+                self.cursor = self.cursor.saturating_sub(1);
+            }
+            (Mode::File, KeyCode::Right, false, _) => {
+                self.cursor = (self.cursor + 1).min(self.input.len());
             }
             (Mode::Normal, KeyCode::Char(c), false, true) => {
                 self.handle_alt_key(c);
@@ -2520,4 +3211,122 @@ fn deliver_research<T: Send + 'static>(
             let _ = tx.send(map(value));
         }
     });
+}
+
+impl App {
+    /// The machine a new run executes on: `None` = this machine. An id
+    /// the book no longer knows resolves to this machine rather than
+    /// silently pointing somewhere else.
+    pub fn selected_machine(&self) -> Option<prism_core::machines::Machine> {
+        if self.machine_id.is_empty() {
+            return None;
+        }
+        let book = prism_core::machines::load_machine_book();
+        book.find(&self.machine_id).cloned()
+    }
+
+    /// Open one workspace file into the viewer panel. The tree stays
+    /// open behind it, so Esc returns to the list rather than nowhere.
+    pub fn open_file(&mut self, ws: &prism_core::workspace::Workspace, rel: &str) {
+        match FileView::open(ws, rel) {
+            Ok(view) => {
+                self.file_view = Some(view);
+                self.mode = Mode::File;
+                self.status = format!("workspace: {rel} · Esc closes · /edit to change");
+            }
+            Err(e) => {
+                self.push_message("system", &format!("open {rel}: {e}"));
+            }
+        }
+    }
+
+    /// The panel that currently owns the keyboard, for the status line.
+    pub fn panel_mode(&self) -> Option<Mode> {
+        if self.mcp_panel.is_some() {
+            Some(Mode::Mcp)
+        } else if self.research_panel.is_some() {
+            Some(Mode::Research)
+        } else if self.tree.is_some() {
+            Some(Mode::Tree)
+        } else if self.file_view.is_some() {
+            Some(Mode::File)
+        } else if self.runs_panel.is_some() {
+            Some(Mode::Runs)
+        } else {
+            None
+        }
+    }
+}
+
+impl App {
+    /// Take the composer's text as a command or a message. Shared by the
+    /// Normal mode and the file panel's view mode, so a file being open
+    /// never swallows a command.
+    fn submit_input(&mut self, tx: &std::sync::mpsc::Sender<Event>) {
+        let text: String = self.input.iter().collect();
+        let text = text.trim().to_string();
+        self.input.clear();
+        self.cursor = 0;
+        self.history_pos = None;
+        if text.is_empty() {
+            return;
+        }
+        self.history.push_back(text.clone());
+        if self.history.len() > 100 {
+            self.history.pop_front();
+        }
+        if text.starts_with('/') {
+            self.run_command(&text, tx);
+        } else {
+            self.send_message(&text, tx);
+        }
+    }
+
+    /// Insert one character into the line the cursor is on. The cursor
+    /// is clamped first: an empty buffer has exactly one (empty) line.
+    fn edit_insert(view: &mut FileView, c: char) {
+        if view.lines.is_empty() {
+            view.lines.push(String::new());
+        }
+        view.cursor_line = view.cursor_line.min(view.lines.len().saturating_sub(1));
+        view.lines[view.cursor_line].push(c);
+        view.dirty = true;
+        view.status = format!("editing line {} (unsaved)", view.cursor_line + 1);
+    }
+
+    /// Enter after the cursor's line: an empty line appears below and the
+    /// cursor follows it. This is a line editor, so text does not move
+    /// mid-line — it says so in the status rather than pretending.
+    fn edit_split(view: &mut FileView) {
+        if view.lines.is_empty() {
+            view.lines.push(String::new());
+        }
+        view.cursor_line = view.cursor_line.min(view.lines.len().saturating_sub(1));
+        view.cursor_line += 1;
+        view.lines.insert(view.cursor_line, String::new());
+        view.dirty = true;
+        view.status = format!("new line {} (unsaved)", view.cursor_line + 1);
+    }
+
+    /// Backspace on the cursor's line; an empty line joins the one
+    /// above it, the way every other editor behaves.
+    fn edit_backspace(view: &mut FileView) {
+        if view.lines.is_empty() {
+            return;
+        }
+        view.cursor_line = view.cursor_line.min(view.lines.len().saturating_sub(1));
+        if view.lines[view.cursor_line].pop().is_some() {
+            view.dirty = true;
+            view.status = format!("editing line {} (unsaved)", view.cursor_line + 1);
+            return;
+        }
+        if view.cursor_line == 0 {
+            return;
+        }
+        let removed = view.lines.remove(view.cursor_line);
+        view.cursor_line -= 1;
+        view.lines[view.cursor_line].push_str(&removed);
+        view.dirty = true;
+        view.status = format!("joined lines at {}", view.cursor_line + 1);
+    }
 }
