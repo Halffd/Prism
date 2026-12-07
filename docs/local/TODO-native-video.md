@@ -73,10 +73,30 @@ avoids H.264 entirely.
       settled.
 - [ ] Re-measure the bench numbers on a quiet box and correct `bench.md`.
 
+## Phase 0 — done: the optional Python sidecar
+
+The "both" decision: native Rust stays the target, and a Prism-owned diffusers
+sidecar ships as an *optional external backend* so nothing is blocked.
+
+- [x] `SIDECAR_ID` in `media.rs`, its default port (8190, distinct from
+      ComfyUI's 8188 and A1111's 7860), and `is_async_provider` entry.
+- [x] `sidecar_video_body` — diffusers-side naming, `frames` clamped by the
+      same `comfyui_frames` the ComfyUI graph uses, optional fields omitted
+      rather than sent empty.
+- [x] Poll route `/v1/video/{id}`; the generic status/media tail reads it, so
+      no bespoke poll code.
+- [x] The media panel offers `sidecar` for video-gen.
+- [x] A refused connection names the fix (`prism sidecar`) instead of a bare
+      fetch error — and only for the sidecar, not for a remote provider.
+
+**Still to do:** the sidecar *process* itself. The Rust side speaks its HTTP
+contract; nothing spawns or supervises the Python daemon. That is the
+`prism sidecar` command the error message already points at, and it needs the
+bundling decision (wheel, uv, or venv-per-install) resolved before it exists.
+
 ## Explicitly out of scope
 
-- Bundling ComfyUI as a fallback backend. Decided against; the native path
-  was chosen over it.
-- A device strategy (Metal/CUDA). Not needed until phase 2 says the CPU path
-  is too slow.
+- Making the sidecar the default. It is an alternative path, not the answer.
+- A device strategy (Metal/CUDA) for the native path — not needed until phase
+  2 says the CPU path is too slow.
 - Android. The size rules it out before speed does.

@@ -165,6 +165,14 @@ pub const COMFYUI_ID: &str = "comfyui";
 pub const NATIVE_ID: &str = "native";
 /// Provider id of real in-process Stable Diffusion inference via Candle.
 pub const CANDLE_ID: &str = "candle";
+/// Provider id of the diffusers sidecar Prism spawns and owns.
+///
+/// Unlike the ComfyUI entry — a third-party install the user configures
+/// themselves — this one is Prism's own subprocess: the host starts it,
+/// watches it, and stops it. It exists so local video generation does not
+/// require installing a second application, while the native Rust path
+/// (see [`crate::candle_video`]) is still being built.
+pub const SIDECAR_ID: &str = "sidecar";
 
 /// Steps A1111 and the built-in ComfyUI graph sample for.
 pub const LOCAL_SD_STEPS: u32 = 20;
@@ -1156,6 +1164,32 @@ pub fn runway_video_body(req: &MediaRequest) -> serde_json::Value {
     body
 }
 
+/// Sidecar video request body (`POST /v1/video`).
+///
+/// Diffusers-side naming, not Runway's: the sidecar takes the prompt, the
+/// frame count already clamped by [`comfyui_frames`], and a source image
+/// when the request is image-to-video. A field the sidecar does not carry
+/// is left out rather than sent empty, because an optional-field server
+/// treats `""` as a value.
+pub fn sidecar_video_body(req: &MediaRequest) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "prompt": req.prompt,
+        "frames": comfyui_frames(req.duration),
+        "width": req.width.unwrap_or(512),
+        "height": req.height.unwrap_or(512),
+    });
+    if let Some(seed) = req.seed {
+        body["seed"] = serde_json::json!(seed);
+    }
+    if let Some(image) = &req.image {
+        body["source_image"] = serde_json::json!(image);
+    }
+    if let Some(steps) = req.steps {
+        body["steps"] = serde_json::json!(steps);
+    }
+    body
+}
+
 /// Meshy 3D-model request body (`POST /v2/text-to-3d`).
 pub fn meshy_model_body(req: &MediaRequest) -> serde_json::Value {
     let mut body = serde_json::json!({
@@ -1260,6 +1294,7 @@ pub fn default_base_url(provider: &str) -> &'static str {
         // Local installs, on the user's machine.
         "a1111" => "http://127.0.0.1:7860",
         "comfyui" => "http://127.0.0.1:8188",
+        "sidecar" => "http://127.0.0.1:8190",
         _ => "",
     }
 }
@@ -1269,7 +1304,7 @@ pub fn default_base_url(provider: &str) -> &'static str {
 pub fn is_async_provider(provider: &str) -> bool {
 matches!(
         provider,
-        "runway" | "kling" | "luma" | "meshy" | "tripo" | "comfyui"
+        "runway" | "kling" | "luma" | "meshy" | "tripo" | "comfyui" | "sidecar"
     )
 }
 
@@ -1357,9 +1392,17 @@ pub async fn run_media<T: Transport + ?Sized>(
                 "runway" => format!("{base}/image_to_video"),
                 "kling" => format!("{base}/videos/image2video"),
                 "luma" => format!("{base}/generations"),
+                // The sidecar speaks AnimateDiff only: one route, and the
+                // same body shape for text- and image-to-video — an absent
+                // `source_image` *is* the text-to-video case.
+                SIDECAR_ID => format!("{base}/v1/video"),
                 _ => format!("{base}"),
             },
-            runway_video_body(req),
+            if req.provider == SIDECAR_ID {
+                sidecar_video_body(req)
+            } else {
+                runway_video_body(req)
+            },
             vec![("X-Runway-Version".to_string(), "2024-11-06".to_string())],
         ),
         MediaKind::Model => (
@@ -1599,6 +1642,10 @@ pub async fn poll_media<T: Transport + ?Sized>(
         "meshy" => format!("{base}/meshy-3d/text-to-3d/{task_id}"),
         "tripo" => format!("{base}/task/{task_id}"),
         "comfyui" => format!("{base}/history/{task_id}"),
+        // The sidecar is a plain async REST surface: the task's own URL
+        // answers with a status, and the media URL once it is done. The
+        // generic tail below reads both, so nothing bespoke is needed.
+        "sidecar" => format!("{base}/v1/video/{task_id}"),
         other => return Err(format!("unknown media provider: {other}")),
     };
 
@@ -2589,5 +2636,59 @@ mod tests {
             }
             other => panic!("expected the prompt queue, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_sidecar_is_an_async_provider() {
+        // Polling only works if the host knows the sidecar answers with a
+        // task id rather than the media itself.
+        assert!(is_async_provider(SIDECAR_ID));
+    }
+
+    #[test]
+    fn the_sidecar_defaults_to_its_own_port() {
+        // A different port from ComfyUI and A1111 so two local backends
+        // can run side by side.
+        assert_eq!(default_base_url(SIDECAR_ID), "http://127.0.0.1:8190");
+    }
+
+    #[test]
+    fn the_sidecar_body_carries_the_prompt_and_a_clamped_frame_count() {
+        let req = MediaRequest {
+            provider: SIDECAR_ID.into(),
+            prompt: "a fox running".into(),
+            duration: Some(2),
+            ..Default::default()
+        };
+        let body = sidecar_video_body(&req);
+        // Diffusers-side naming, not Runway's.
+        assert_eq!(body["prompt"], "a fox running");
+        // 2 seconds at 8 fps is 16 frames — the same clamp the ComfyUI
+        // graph uses, so the two local backends agree.
+        assert_eq!(body["frames"], 16);
+    }
+
+    #[test]
+    fn the_sidecar_body_leaves_out_a_field_it_does_not_carry() {
+        let req = MediaRequest {
+            provider: SIDECAR_ID.into(),
+            prompt: "a fox".into(),
+            seed: Some(7),
+            image: Some("data:image/png;base64,AAAA".into()),
+            ..Default::default()
+        };
+        let body = sidecar_video_body(&req);
+        // Present only when set: an empty string is a value, not an absent
+        // field, and an optional-field server would keep it.
+        assert_eq!(body["seed"], 7);
+        assert_eq!(body["source_image"], "data:image/png;base64,AAAA");
+
+        let plain = sidecar_video_body(&MediaRequest {
+            provider: SIDECAR_ID.into(),
+            prompt: "a fox".into(),
+            ..Default::default()
+        });
+        assert!(plain.get("seed").is_none());
+        assert!(plain.get("source_image").is_none());
     }
 }

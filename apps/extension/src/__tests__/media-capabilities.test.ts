@@ -464,3 +464,85 @@ describe('Media model lists', () => {
     expect(defaults.length).toBeGreaterThan(0);
   });
 });
+
+describe('the sidecar video backend', () => {
+  /** A client whose videoGen call answers the way it is told. */
+  function videoClient(response: { success: boolean; error?: string }) {
+    const calls: Array<Record<string, unknown>> = [];
+    return {
+      calls,
+      client: {
+        setCapabilityProvider(_capability: string, provider: string, cfg: unknown) {
+          calls.push({ provider, cfg });
+        },
+        videoGen: async () => response,
+      },
+    };
+  }
+
+  it('names the sidecar as a video provider', () => {
+    // Without this the panel never offers it, whatever the core supports.
+    expect(providersForCapability('video-gen')).toContain('sidecar');
+  });
+
+  it('says the sidecar is not running when the connection is refused', async () => {
+    const { client } = videoClient({ success: false, error: 'Failed to fetch' });
+    await expect(
+      generateVideo(
+        client as never,
+        { provider: 'sidecar', apiKey: '', model: '' },
+        { prompt: 'a fox running' },
+      ),
+    ).rejects.toThrow(/sidecar is not running/i);
+  });
+
+  it('says the sidecar is not running on an ECONNREFUSED body', async () => {
+    // A Rust-side refusal reaches the extension as the raw error string.
+    const { client } = videoClient({ success: false, error: 'ECONNREFUSED 127.0.0.1:8190' });
+    await expect(
+      generateVideo(
+        client as never,
+        { provider: 'sidecar', apiKey: '', model: '' },
+        { prompt: 'a fox running' },
+      ),
+    ).rejects.toThrow(/sidecar is not running/i);
+  });
+
+  it('does not blame the sidecar when another provider is refused', async () => {
+    // The message is specific to a subprocess Prism owns; a remote provider
+    // being down is the user's problem, phrased as such.
+    const { client } = videoClient({ success: false, error: 'Failed to fetch' });
+    await expect(
+      generateVideo(
+        client as never,
+        { provider: 'runway', apiKey: '', model: '' },
+        { prompt: 'a fox running' },
+      ),
+    ).rejects.toThrow(/Failed to fetch/);
+    // The same refusal on a remote provider is the provider being down,
+    // and the message must not claim Prism's own subprocess is missing.
+    await expect(
+      generateVideo(
+        client as never,
+        { provider: 'runway', apiKey: '', model: '' },
+        { prompt: 'a fox running' },
+      ),
+    ).rejects.not.toThrow(/sidecar is not running/i);
+  });
+
+  it('passes the sidecar its own address, never the chat provider url', async () => {
+    const { client, calls } = videoClient({
+      success: true,
+      data: { videoUrl: 'blob:video' },
+    });
+    await generateVideo(
+      client as never,
+      { provider: 'sidecar', apiKey: '', model: '', baseUrl: 'http://127.0.0.1:8190/' },
+      { prompt: 'a fox running' },
+    );
+    expect(calls[0]).toEqual({
+      provider: 'sidecar',
+      cfg: expect.objectContaining({ apiUrl: 'http://127.0.0.1:8190/' }),
+    });
+  });
+});

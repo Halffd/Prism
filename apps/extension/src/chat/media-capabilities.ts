@@ -224,7 +224,7 @@ export const MEDIA_CAPABILITY_LABELS: Record<MediaCapability, string> = {
 export const MEDIA_CAPABILITY_PROVIDERS: Record<MediaCapability, string[]> = {
   'image-gen': ['huggingface'],
   inpaint: ['stability', 'huggingface', 'fireworks'],
-  'video-gen': ['runway', 'kling', 'luma', 'comfyui'],
+  'video-gen': ['runway', 'kling', 'luma', 'comfyui', 'sidecar'],
   'model-gen': ['meshy', 'tripo'],
 };
 
@@ -353,6 +353,33 @@ export type MediaResult =
   | { kind: 'image'; url: string; blob?: Blob }
   | { kind: 'video'; url: string; blob?: Blob }
   | { kind: 'model'; url: string; blob?: Blob };
+
+/** What the panel says when the video sidecar is not running. */
+export const SIDECAR_NOT_RUNNING =
+  'The video sidecar is not running. Start it with `prism sidecar`, or set its address in Settings.';
+
+/**
+ * Whether a failed capability call is a connection refusal.
+ *
+ * A local backend that is not listening surfaces as a fetch failure, which
+ * a user reads as "the provider is broken" rather than "nothing is there".
+ * The two are distinguished here so the panel can name the fix.
+ */
+function isConnectionRefused(response: {
+  success: boolean;
+  error?: string;
+}): boolean {
+  const error = (response.error ?? '').toLowerCase();
+  return (
+    error.includes('connection refused') ||
+    error.includes('econnrefused') ||
+    error.includes('failed to fetch') ||
+    error.includes('networkerror') ||
+    // A refusal reaches the extension as an empty body with a transport
+    // error, not an HTTP status.
+    error.includes('load failed')
+  );
+}
 
 /** The error thrown when a media request fails. */
 export class MediaCapabilityError extends Error {
@@ -546,6 +573,12 @@ export async function generateVideo(
   });
   const response = await client.videoGen(buildVideoRequest(params));
   if (!response.success || !response.data) {
+    // The sidecar is a subprocess Prism owns, so a transport failure means
+    // it is not running — a different failure from a provider being down,
+    // and one the user can fix. A bare fetch error would name neither.
+    if (settings.provider === 'sidecar' && isConnectionRefused(response)) {
+      throw new MediaCapabilityError(SIDECAR_NOT_RUNNING);
+    }
     throw new MediaCapabilityError(
       response.error || 'Video generation failed.',
     );
