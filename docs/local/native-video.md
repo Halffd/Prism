@@ -1,10 +1,24 @@
 # Local Video Generation: Architecture
 
-**Status:** phase 1 complete (layout proven, cost partly measured); phase 2 not started
+**Status:** sidecar protocol landed; the daemon's lifecycle is not built
 **Crate:** `crates/prism-core`, feature `candle-sd`
 **Plan:** `docs/plans/native-video-inference.md`
+**Roadmap:** `docs/local/TODO-native-video.md`
 
-## The problem you're solving
+## The principle this architecture is built on
+
+**Prism owns the user experience, lifecycle, configuration, model management
+and provider abstraction. The inference implementation can be Rust, Python, or
+an external backend.**
+
+That framing matters more than any single backend, and it replaces an earlier
+and wrong one: that native Rust inference is the "principled" answer and
+Python a compromise. It isn't. If the model ecosystem is Python-first, a
+well-contained Python sidecar is the better *implementation* — what matters is
+that Prism owns the lifecycle, so the engine is replaceable without rewriting
+the product.
+
+## The problem this solves
 
 Local video generation currently requires a separately installed and
 manually configured ComfyUI instance. ComfyUI is not the video model — it is an
@@ -12,8 +26,43 @@ execution environment for Stable Diffusion graphs. Requiring users to install
 and configure a second AI application per capability makes Prism a collection
 of configuration panels rather than the application.
 
-The native path was chosen over bundling ComfyUI, explicitly accepting that it
-is the more expensive option.
+## The shape
+
+```
+Prism
+  ├── sidecar     8190  Prism-owned Python daemon (AnimateDiff)
+  ├── comfyui     8188  external workflow engine (advanced users)
+  ├── a1111       7860  external image backend
+  └── cloud             runway, kling, luma, …
+```
+
+Three of these are external installs the user manages. The sidecar is the one
+Prism spawns, watches, and stops — which is why its not-running state is a
+first-class message rather than an opaque transport error.
+
+## Decisions the lifecycle must honour
+
+These are settled before the daemon exists, because retrofitting any of them
+means rewriting the supervisor.
+
+**1. The sidecar is not a service.** It starts lazily on the first video
+request, is reused while needed, and stops on an explicit idle policy. A
+permanently-running Python process for a capability the user touches
+occasionally is the "collection of daemons" problem wearing a different hat.
+
+**2. Prism does not bind to a Python environment strategy.** `uv` managing an
+isolated per-install environment with a lockfile is the leaning, because it
+gives reproducibility without touching the system Python. The abstraction must
+not make this a one-way door.
+
+**3. The HTTP protocol is independent of the process manager.** The core talks
+to a sidecar that is already running exactly as it talks to one it spawned.
+That keeps remote/local symmetric, and it is what makes the whole surface
+testable without launching Python.
+
+**Security, non-negotiable.** The daemon binds loopback by default, local
+requests carry a per-instance token, and an open localhost port is never
+treated as trusted. The token is generated per install, not a constant.
 
 ## What already exists (verified, not inferred)
 

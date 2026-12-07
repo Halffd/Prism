@@ -43,6 +43,8 @@ pub mod candle_llm;
 pub mod candle_sd;
 #[cfg(feature = "candle-sd")]
 pub mod candle_video;
+/// The video sidecar's runtime contract (see `docs/local/native-video.md`).
+pub mod sidecar;
 pub mod catalog;
 pub mod client;
 pub mod commands;

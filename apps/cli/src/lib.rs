@@ -7,6 +7,7 @@ pub mod events;
 pub mod features;
 pub mod runs;
 pub mod serve;
+pub mod sidecar;
 pub mod tui_server;
 pub mod state;
 pub mod ui;

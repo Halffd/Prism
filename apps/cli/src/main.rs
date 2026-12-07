@@ -47,6 +47,7 @@ fn main() -> anyhow::Result<()> {
             "run" => return cmd::run_cli(rest),
             "runs" => return prism_cli::runs::runs_cli(rest),
             "machines" => return prism_cli::runs::machines_cli(rest),
+            "sidecar" => return prism_cli::sidecar::sidecar_cli(rest),
             "workspace" => return cmd::workspace_cli(rest),
             "status" => return cmd::status_cli(rest),
             "agents" => return cmd::agents_cli(rest),
@@ -121,6 +122,8 @@ fn print_help() {
     println!("  agents [list|show <name>|run <name> <task>] [--json]");
     println!("  permissions [list|tools|set <tool> <level>|default <level>|reset [tool]]");
     println!("  mcp [list|tools|test|call <server> <tool> [json]]");
+    println!("  sidecar [status|start|stop|rotate]");
+    println!("                               local video daemon (loopback; idle-stops itself)");
     println!("  auth [list|set <provider> <key>|clear <provider>|env]");
     println!("  api [status|url <url>|token <token>]");
     println!("  status [--json]               local state + daemon status");
