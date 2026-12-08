@@ -122,7 +122,8 @@ fn print_help() {
     println!("  agents [list|show <name>|run <name> <task>] [--json]");
     println!("  permissions [list|tools|set <tool> <level>|default <level>|reset [tool]]");
     println!("  mcp [list|tools|test|call <server> <tool> [json]]");
-    println!("  sidecar [status|start|stop|rotate]");
+    println!("  sidecar [status|start|stop|rotate|mode]");
+    println!("  sidecar --mode <prism|external>  who owns the daemon (persisted)");
     println!("                               local video daemon (loopback; idle-stops itself)");
     println!("  auth [list|set <provider> <key>|clear <provider>|env]");
     println!("  api [status|url <url>|token <token>]");
