@@ -603,6 +603,22 @@ pub fn spawn_media(
     req: crate::media::MediaRequest,
     tx: Sender<crate::media::MediaOutcome>,
 ) {
+    // The sidecar is the one provider whose daemon has to be alive before
+    // the request can be answered, and whose lifecycle is Prism's to own
+    // in prism-owned mode. An external daemon is never touched here —
+    // it is the user's, and it is presumed already running.
+    let lifecycle: Option<String> = if req.provider == crate::media::SIDECAR_ID {
+        match crate::sidecar::preflight(&req) {
+            Ok(()) => None,
+            Err(e) => Some(e),
+        }
+    } else {
+        None
+    };
+    if let Some(message) = lifecycle {
+        let _ = tx.send(crate::media::MediaOutcome::Failed(message));
+        return;
+    }
     runtime().spawn(async move {
         match crate::media::run_media(transport(), kind, &req).await {
             Ok(outcome) => {

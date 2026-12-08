@@ -158,6 +158,161 @@ pub fn base_url(port: u16) -> String {
     format!("http://127.0.0.1:{port}")
 }
 
+/// The file the chosen mode is persisted in.
+///
+/// The state directory rather than the config root, so a reset cannot
+/// take the mode with it and so it sits beside the token it pairs with.
+pub fn mode_path(config_root: &Path) -> PathBuf {
+    state_dir(config_root).join("mode")
+}
+
+/// Read the installed mode's name, defaulting to `prism`.
+///
+/// A thin wrapper for callers that only want the word; most should use
+/// [`resolve_mode`], which hands back the mode itself.
+pub fn read_mode(config_root: &Path) -> String {
+    resolve_mode(config_root).to_string()
+}
+
+/// Whether a daemon is listening on the port.
+///
+/// A loopback *connect*, not an HTTP GET: probing must not send a request
+/// the daemon has to answer, because at preflight nothing has been asked
+/// for yet. A connect is refused instantly on a quiet port.
+pub fn is_listening(port: u16) -> bool {
+    use std::net::{TcpStream, ToSocketAddrs};
+    let addr = match ("127.0.0.1", port)
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut addrs| addrs.next())
+    {
+        Some(addr) => addr,
+        None => return false,
+    };
+    TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
+}
+
+/// The daemon's mode: who owns the Python process.
+///
+/// This decides the *lifecycle*, never the address. Both modes speak the
+/// same HTTP protocol on the same loopback port with the same token, so a
+/// user can move between them without Prism reconfiguring anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Prism started it, Prism stops it.
+    Prism,
+    /// The user started it; Prism only talks to it.
+    External,
+}
+
+impl Mode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Mode::Prism => "prism",
+            Mode::External => "external",
+        }
+    }
+}
+
+impl std::fmt::Display for Mode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Parse a mode name.
+///
+/// `owned` is accepted because it is the word a user actually reaches for
+/// when they mean "the one Prism runs"; accepting it costs one arm and
+/// avoids a confusing rejection.
+pub fn parse_mode(value: &str) -> Option<Mode> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "prism" | "owned" => Some(Mode::Prism),
+        "external" => Some(Mode::External),
+        _ => None,
+    }
+}
+
+/// Resolve the installed mode.
+pub fn resolve_mode(config_root: &Path) -> Mode {
+    std::fs::read_to_string(mode_path(config_root))
+        .ok()
+        .and_then(|value| parse_mode(&value))
+        .unwrap_or(Mode::Prism)
+}
+
+/// The port a base URL names, if it names one.
+///
+/// Written by hand rather than pulled from a URL crate because the shapes
+/// that reach here are few and fixed — `http://host:8190`, with or without
+/// a trailing slash — and a parser that accepts every URL in existence
+/// would only add a dependency for two forms. Anything it cannot read
+/// returns `None`, and the caller falls back to the resolved port.
+fn url_port(url: &str) -> Option<u16> {
+    let without_scheme = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))?;
+    let host_port = without_scheme.split('/').next()?;
+    let (_host, port) = host_port.rsplit_once(':')?;
+    port.parse().ok()
+}
+
+/// Persist the mode. Failing to write is fatal to the caller's request,
+/// because silently staying in the old mode is worse than a visible error.
+pub fn write_mode(config_root: &Path, mode: Mode) -> Result<(), String> {
+    let path = mode_path(config_root);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot create the sidecar state dir: {error}"))?;
+    }
+    std::fs::write(&path, mode.as_str())
+        .map_err(|error| format!("cannot save the sidecar mode: {error}"))
+}
+
+/// Check that the sidecar can answer a request before it is spent.
+///
+/// This is the seam between the request path and the lifecycle. It does
+/// *not* spawn anything: the core never opens sockets to a daemon it did
+/// not create, and spawning a Python interpreter from a media request
+/// would couple the request path to the packaging. It answers the
+/// question the request path actually needs — "will this request be
+/// answerable?" — and names the mode when the answer is no.
+///
+/// - **Prism-owned**: the daemon is expected to be up by now, because
+///   `prism sidecar start` (or the lazy path in the CLI) started it. A
+///   quiet port is a stale-daemon problem the user can see and fix.
+/// - **External**: the daemon is the user's, and presumed running. A
+///   quiet port says so, and says nothing about Prism.
+pub fn preflight(req: &crate::media::MediaRequest) -> Result<(), String> {
+    // The port comes from the request rather than from the environment,
+    // because the request is where the override already lives: an empty
+    // `base_url` means "use the default", and an explicit one is the URL
+    // the request is actually going to. Falling back to the resolved port
+    // keeps the two in step when nobody set either.
+    let port = url_port(&req.base_url).unwrap_or_else(resolve_port);
+    if is_listening(port) {
+        return Ok(());
+    }
+    // The config root is only needed to answer "which mode?", which is
+    // the difference between two very different errors.
+    let mode = crate::host::config_dir()
+        .map(|root| resolve_mode(&root))
+        .unwrap_or(Mode::Prism);
+    let message = match mode {
+        Mode::Prism => format!(
+            "the sidecar daemon is not listening on {} (prism-owned): \
+             run `prism sidecar start` to bring it up",
+            port
+        ),
+        Mode::External => format!(
+            "the sidecar daemon is not listening on {} (external mode): \
+             start your own daemon, or `prism sidecar --mode prism` to let Prism own it",
+            port
+        ),
+    };
+    Err(message)
+}
+
 /// The header a request carries.
 ///
 /// A per-install token, not a shared secret: the point is that an open
@@ -292,5 +447,85 @@ mod tests {
         assert_eq!(built.root, Path::new("/config/prism/sidecar"));
         assert_eq!(built.token, "tok");
         assert!(!built.external);
+    }
+
+    // --- the two modes -------------------------------------------------
+    //
+    // The invariant that decides these: the mode changes *who owns the
+    // process*, never how the daemon is addressed. A caller that knows
+    // the mode can tell the user why a daemon is not answering, and does
+    // not have to know who started it.
+
+    #[test]
+    fn a_mode_round_trips_through_disk_and_defaults_to_prism() {
+        let dir = std::env::temp_dir().join(format!("prism-core-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Nothing written yet: the out-of-the-box answer is the mode that
+        // works without the user having started anything.
+        assert_eq!(resolve_mode(&dir), Mode::Prism);
+        assert_eq!(read_mode(&dir), "prism");
+        write_mode(&dir, Mode::External).unwrap();
+        assert_eq!(resolve_mode(&dir), Mode::External);
+        write_mode(&dir, Mode::Prism).unwrap();
+        assert_eq!(resolve_mode(&dir), Mode::Prism);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_garbage_mode_file_falls_back_to_prism() {
+        let dir = std::env::temp_dir().join(format!("prism-core-mode-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(mode_path(&dir).parent().unwrap()).unwrap();
+        std::fs::write(mode_path(&dir), "comfyui-is-my-sidecar-now").unwrap();
+        // An unreadable mode is not a reason to refuse to run.
+        assert_eq!(resolve_mode(&dir), Mode::Prism);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_mode_name_round_trips_through_its_display() {
+        assert_eq!(parse_mode("prism"), Some(Mode::Prism));
+        assert_eq!(parse_mode("owned"), Some(Mode::Prism));
+        assert_eq!(parse_mode("external"), Some(Mode::External));
+        assert_eq!(parse_mode("nonsense"), None);
+        assert_eq!(Mode::External.to_string(), "external");
+    }
+
+    #[test]
+    fn the_mode_lives_beside_the_token_not_in_the_config_root() {
+        // Both survive a boot, and neither lands somewhere a reset would
+        // take them with it.
+        let root = Path::new("/config/prism");
+        assert_eq!(mode_path(root), Path::new("/config/prism/sidecar/mode"));
+        assert!(mode_path(root).starts_with(state_dir(root)));
+    }
+
+    #[test]
+    fn a_port_is_read_from_the_url_the_request_actually_uses() {
+        // The port comes from the request, because that is where the
+        // override already lives; this is the seam both modes resolve
+        // their "is anything listening?" through.
+        assert_eq!(url_port("http://127.0.0.1:8190"), Some(8190));
+        assert_eq!(url_port("http://127.0.0.1:8190/"), Some(8190));
+        assert_eq!(url_port("http://host.example/"), None);
+        assert_eq!(url_port(""), None);
+    }
+
+    #[test]
+    fn a_quiet_port_reports_the_mode_it_is_in() {
+        // A port that is certainly not listening (an unassigned, closed
+        // high port) surfaces the message the mode says it should.
+        let req = crate::media::MediaRequest {
+            provider: crate::media::SIDECAR_ID.to_string(),
+            base_url: format!("http://127.0.0.1:1"),
+            prompt: "a fox running".into(),
+            ..Default::default()
+        };
+        let error = preflight(&req).unwrap_err();
+        // The message must carry the port, because that is what the user
+        // has to go and check.
+        assert!(error.contains(" 1 "), "missing the port in: {error}");
+        assert!(error.contains("prism-owned"), "missing the mode in: {error}");
+        assert!(error.contains("sidecar"), "missing the noun in: {error}");
     }
 }

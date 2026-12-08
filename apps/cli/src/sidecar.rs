@@ -234,73 +234,13 @@ pub fn read_token(config_root: &std::path::Path) -> Option<String> {
 /// addressed — both modes speak the same HTTP protocol on the same
 /// loopback port with the same token, which is what keeps a user able to
 /// move between them without reconfiguring anything Prism talks to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
-    /// Prism started it, Prism stops it.
-    Prism,
-    /// The user started it; Prism only talks to it.
-    External,
-}
-
-impl Mode {
-    /// The name it round-trips through config and CLI flags.
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Mode::Prism => "prism",
-            Mode::External => "external",
-        }
-    }
-}
-
-impl std::fmt::Display for Mode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Parse a mode name, accepting both spellings of the Prism-owned one.
 ///
-/// `owned` is accepted because it is the word a user reaches for when
-/// they mean "the one Prism runs"; accepting it costs one arm and avoids
-/// a confusing rejection.
-pub fn parse_mode(value: &str) -> Option<Mode> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "prism" | "owned" => Some(Mode::Prism),
-        "external" => Some(Mode::External),
-        _ => None,
-    }
-}
-
-/// The file the chosen mode is persisted in.
-pub fn mode_path(config_root: &std::path::Path) -> std::path::PathBuf {
-    prism_core::sidecar::state_dir(config_root).join("mode")
-}
-
-/// Read the installed mode, defaulting to Prism-owned.
-///
-/// The default is Prism-owned because it is the mode that works on a
-/// fresh install with nothing pre-started: external mode requires the
-/// user to have already done something, so it cannot be the default
-/// without breaking the first run.
-pub fn read_mode(config_root: &std::path::Path) -> Mode {
-    std::fs::read_to_string(mode_path(config_root))
-        .ok()
-        .and_then(|value| parse_mode(&value))
-        .unwrap_or(Mode::Prism)
-}
-
-/// Persist the mode. Failing to write is fatal to the caller's request,
-/// because silently staying in the old mode is worse than an error the
-/// user can see.
-pub fn write_mode(config_root: &std::path::Path, mode: Mode) -> Result<(), String> {
-    let path = mode_path(config_root);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("cannot create the sidecar state dir: {error}"))?;
-    }
-    std::fs::write(&path, mode.as_str())
-        .map_err(|error| format!("cannot save the sidecar mode: {error}"))
-}
+/// This lives in prism-core, not here, because the request path has to
+/// know which mode it is in before it can tell the user why a daemon is
+/// not answering. The CLI re-exports it rather than keeping a second copy
+/// that can drift.
+pub use prism_core::sidecar::Mode;
+pub use prism_core::sidecar::{mode_path, parse_mode, read_mode, resolve_mode, write_mode};
 
 /// `prism sidecar` — the things a user does with the daemon.
 ///
@@ -326,7 +266,7 @@ pub fn sidecar_cli(args: &[String]) -> anyhow::Result<()> {
         eprintln!("no config directory: cannot find the sidecar state");
         return Ok(());
     };
-    let saved_mode = read_mode(&root);
+    let saved_mode = resolve_mode(&root);
     let mode = if let Some(flag) = flag_mode {
         if flag != saved_mode {
             write_mode(&root, flag).map_err(anyhow::Error::msg)?;
@@ -767,11 +707,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         // Nothing written yet: the out-of-the-box answer is the mode that
         // works without the user having done anything.
-        assert_eq!(read_mode(&dir), Mode::Prism);
+        assert_eq!(resolve_mode(&dir), Mode::Prism);
         write_mode(&dir, Mode::External).unwrap();
-        assert_eq!(read_mode(&dir), Mode::External);
+        assert_eq!(resolve_mode(&dir), Mode::External);
         write_mode(&dir, Mode::Prism).unwrap();
-        assert_eq!(read_mode(&dir), Mode::Prism);
+        assert_eq!(resolve_mode(&dir), Mode::Prism);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -784,7 +724,7 @@ mod tests {
         std::fs::create_dir_all(prism_core::sidecar::state_dir(&dir)).unwrap();
         std::fs::write(mode_path(&dir), "comfyui-is-my-sidecar-now").unwrap();
         // An unreadable mode is not a reason to refuse to run.
-        assert_eq!(read_mode(&dir), Mode::Prism);
+        assert_eq!(resolve_mode(&dir), Mode::Prism);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -807,7 +747,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         write_mode(&dir, Mode::External).unwrap();
         assert!(mode_path(&dir).starts_with(prism_core::sidecar::state_dir(&dir)));
-        assert_eq!(read_mode(&dir), Mode::External);
+        assert_eq!(resolve_mode(&dir), Mode::External);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
