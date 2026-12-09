@@ -361,7 +361,9 @@ pub fn sidecar_cli(args: &[String]) -> anyhow::Result<()> {
                         supervisor.base_url(),
                         spec.idle.as_secs()
                     );
-                    let _ = supervisor.stop();
+                    // `start` is a connectivity check: it proves the daemon comes up, then
+                    // stops it, because the lazy path owns the real start.
+                    supervisor.stop();
                 }
                 // External: the daemon is the user's to start, so the
                 // message says exactly which port to point Prism at.
