@@ -63,11 +63,18 @@ class Task:
     url: str | None = None
     failure_reason: str | None = None
     created_at: float = field(default_factory=time.time)
+    # Where the finished file is served from, relative to this daemon.
+    # The handler converts this into a full URL for the caller.
+    media_path: str | None = None
 
-    def public(self) -> dict[str, Any]:
+    def public(self, origin: str = "") -> dict[str, Any]:
         body: dict[str, Any] = {"task_id": self.id, "status": self.status}
+        if self.media_path is not None:
+            # An absolute URL, because the caller hands this to something
+            # that has no idea how to resolve a bare path.
+            body["url"] = f"{origin}{self.media_path}" if origin else self.media_path
         if self.url is not None:
-            body["url"] = self.url
+            body.setdefault("url", self.url)
         if self.failure_reason is not None:
             body["failure_reason"] = self.failure_reason
         return body
@@ -148,7 +155,10 @@ class Engine:
             )
         out = result.frames[0] if isinstance(result.frames, list) else result.frames
         self._export(out, str(target))
-        task.url = str(target)
+        # The media route is where the file is served from; the handler
+        # turns this into a full URL using the origin the client asked on,
+        # so whoever the caller hands it to can fetch it.
+        task.media_path = f"/media/{target.name}"
         task.status = "succeeded"
 
 
@@ -219,6 +229,11 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
+    def _origin(self) -> str:
+        """`http://host:port` from the request's Host header."""
+        host = (self.headers.get("Host") or "").strip()
+        return f"http://{host}" if host else ""
+
     def _authorised(self) -> bool:
         expected = self.state.token
         if not expected:
@@ -284,7 +299,9 @@ class Handler(BaseHTTPRequestHandler):
             if task is None:
                 self._send(404, {"error": f"no task {task_id}"})
                 return
-            self._send(200, task.public())
+            # The origin the caller asked on: with it the URL is fetchable
+            # by whatever they hand it to, without it they got a path.
+            self._send(200, task.public(self._origin()))
             return
         if path == "/v1/health":
             self._send(
@@ -295,7 +312,35 @@ class Handler(BaseHTTPRequestHandler):
                 },
             )
             return
+        if path.startswith("/media/"):
+            self._serve_media(path[len("/media/") :])
+            return
         self._send(404, {"error": f"no route {path}"})
+
+    def _serve_media(self, name: str) -> None:
+        """Stream a finished generation.
+
+        The client reads `url` and hands it to a browser, a phone, or
+        whatever asked for the video — so the address has to be fetchable,
+        not a path on the daemon's own disk. This is that address.
+        """
+        # Only a bare file name is served: no traversal, no absolutes.
+        if "/" in name or ".." in name or not name:
+            self._send(400, {"error": "invalid media name"})
+            return
+        target = (self.state.out_dir / name).resolve()
+        if not target.is_file() or self.state.out_dir.resolve() not in target.parents:
+            self._send(404, {"error": "no such media"})
+            return
+        media_type = "video/mp4" if name.endswith(".mp4") else "application/octet-stream"
+        size = target.stat().st_size
+        self.send_response(200)
+        self.send_header("Content-Type", media_type)
+        self.send_header("Content-Length", str(size))
+        self.end_headers()
+        with open(target, "rb") as handle:
+            while chunk := handle.read(64 * 1024):
+                self.wfile.write(chunk)
 
 
 def _constant_time_eq(a: str, b: str) -> bool:

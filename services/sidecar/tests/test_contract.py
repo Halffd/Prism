@@ -12,6 +12,7 @@ import threading
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -41,7 +42,8 @@ class _FakeEngine:
         target = out_dir / f"{task.id}.mp4"
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(b"\0\0\0 ftyp")
-        task.url = str(target)
+        # The route the file is served from, mirroring the real engine.
+        task.media_path = f"/media/{target.name}"
         task.status = "succeeded"
 
 
@@ -82,7 +84,13 @@ def secured(tmp_path):
     server.server_close()
 
 
-def _request(url: str, method: str, body: dict | None = None, token: str = "") -> tuple[int, dict]:
+def _request(
+    url: str,
+    method: str,
+    body: dict | None = None,
+    token: str = "",
+    raw: bool = False,
+) -> tuple[int, Any]:
     headers = {"Content-Type": "application/json"}
     if token:
         headers["x-prism-sidecar-token"] = token
@@ -90,9 +98,11 @@ def _request(url: str, method: str, body: dict | None = None, token: str = "") -
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(request) as response:
-            return response.status, json.loads(response.read() or b"{}")
+            payload = response.read() or b""
+            return response.status, payload if raw else json.loads(payload or b"{}")
     except urllib.error.HTTPError as error:
-        return error.code, json.loads(error.read() or b"{}")
+        payload = error.read() or b"{}"
+        return error.code, payload if raw else json.loads(payload or b"{}")
 
 
 def _wait_for_terminal(url: str, task_id: str) -> dict:
@@ -123,13 +133,33 @@ def test_the_request_body_the_rust_client_sends_is_accepted(running):
     assert (task.width, task.height) == (512, 512)
 
 
-def test_a_task_succeeds_and_carries_the_url_the_client_parses(running):
+def test_a_task_succeeds_and_carries_a_fetchable_url(running):
     url, _, _ = running
     _, created = _request(f"{url}/v1/video", "POST", TEXT_TO_VIDEO)
     body = _wait_for_terminal(url, created["task_id"])
     assert str(body["status"]).lower() in {"succeeded", "completed", "done"}
-    # `parse_media_url` looks for `url` first.
-    assert body["url"].endswith(".mp4")
+    # The client hands this URL to a browser, a phone, or a remote caller,
+    # so it has to be fetchable — not a path on this machine's disk.
+    assert body["url"].startswith("http://"), body["url"]
+    # ...and the thing it points at really is served.
+    status, _ = _request(body["url"], "GET", raw=True)
+    assert status == 200
+
+
+def test_the_media_route_serves_the_finished_file(running):
+    url, _, _ = running
+    _, created = _request(f"{url}/v1/video", "POST", TEXT_TO_VIDEO)
+    body = _wait_for_terminal(url, created["task_id"])
+    status, payload = _request(body["url"], "GET", raw=True)
+    assert status == 200
+    assert payload  # real bytes, not an empty placeholder
+
+
+def test_the_media_route_refuses_traversal(running):
+    url, _, _ = running
+    status, body = _request(f"{url}/media/..%2f..%2fetc%2fpasswd", "GET", raw=True)
+    # A path outside the media directory is not this daemon's to hand out.
+    assert status in (400, 404)
 
 
 def test_an_optional_field_is_omitted_when_the_client_did_not_send_it(running):
