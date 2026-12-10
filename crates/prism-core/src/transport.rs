@@ -79,6 +79,21 @@ mod native {
 
     impl ReqwestTransport {
         pub fn new() -> Self {
+            // rustls is built `no-provider` (see the workspace's reqwest
+            // dependency) so no C library has to be cross-compiled for
+            // Android. The trade is that rustls panics on the first TLS
+            // handshake unless a provider is installed, so the process
+            // installs one here, once, before any request is made.
+            //
+            // `ring` is the provider: it cross-compiles with the Rust
+            // toolchain alone, where the default `aws-lc-rs` needs a
+            // cross-compiling clang that is not part of this repo's
+            // build. Installed per-process, since rustls keeps it in a
+            // process-global; the ignore is for a second call from a
+            // test that constructs a transport twice.
+            rustls::crypto::ring::default_provider()
+                .install_default()
+                .ok();
             Self {
                 client: reqwest::Client::new(),
             }

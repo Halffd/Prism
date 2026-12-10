@@ -18,6 +18,10 @@ regex = { workspace = true }
 # identically on both targets.
 tokio = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
+# The TLS provider the transport installs. Depended on directly because
+# rustls is built `no-provider` — see `transport.rs` for why, and why the
+# provider is `ring` rather than the crate default.
+rustls = { workspace = true, optional = true }
 dirs = { version = "6", optional = true }
 
 # Real neural inference (features `candle-sd` / `candle-llm`). Kept optional
@@ -38,7 +42,7 @@ libc = "0.2"
 
 [features]
 default = ["native-transport"]
-native-transport = ["dep:tokio", "dep:reqwest", "dep:dirs"]
+native-transport = ["dep:tokio", "dep:reqwest", "dep:dirs", "dep:rustls"]
 candle-sd = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers"]
 # Real quantized chat inference from a local GGUF + tokenizer.json.
 candle-llm = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers"]
