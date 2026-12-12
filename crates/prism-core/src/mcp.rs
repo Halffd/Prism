@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// One configured server: how to spawn it.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct McpServerConfig {
     pub command: String,
@@ -29,6 +29,61 @@ pub struct McpServerConfig {
     pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Inherit the host environment into the child?
+    ///
+    /// Defaults to `false` deliberately: an MCP server is third-party
+    /// code, and the inherited environment is where a host keeps its
+    /// credentials. A child that needs a variable gets it from `env`.
+    /// `true` restores the old behaviour for a server that genuinely
+    /// needs the host's PATH, HOME and friends.
+    #[serde(default)]
+    pub inherit_env: bool,
+    /// Extra variables to inherit even when `inherit_env` is false.
+    /// Names only — a value here is ignored, because `env` is where a
+    /// value belongs.
+    #[serde(default)]
+    pub inherit_env_list: Vec<String>,
+    /// The directory the child starts in.
+    ///
+    /// Default `"."` is the host's cwd, which a detached run already
+    /// sets to the run's workspace — so a server that reads a relative
+    /// path is scoped to the run that spawned it without any extra
+    /// config. Set it explicitly to pin a server to one tree.
+    #[serde(default)]
+    pub cwd: Option<String>,
+}
+
+/// The environment one MCP child starts with.
+///
+/// Default is *nothing inherited*. An MCP server is third-party code
+/// and the host's environment is where credentials live, so a child
+/// sees only what `inherit_env` (blanket) and `inherit_env_list` (by
+/// name) grant it, plus whatever `env` declares. `env` always wins: a
+/// server that was handed a secret on purpose keeps it.
+///
+/// This is an allowlist, not a vault. It stops the *accidental* leak —
+/// every server previously inherited every variable, including
+/// `PRISM_API_TOKEN` — and a server that names a secret explicitly still
+/// gets it, because the alternative is breaking servers that need one.
+pub fn child_env(cfg: &McpServerConfig) -> BTreeMap<String, String> {
+    let mut env: BTreeMap<String, String> = BTreeMap::new();
+    if cfg.inherit_env {
+        for (name, value) in std::env::vars() {
+            env.insert(name, value);
+        }
+    } else {
+        // Names only: the value still comes from the host, so a list of
+        // names never puts a value on the command line or in the file.
+        for name in &cfg.inherit_env_list {
+            if let Some(value) = std::env::var(name).ok() {
+                env.insert(name.clone(), value);
+            }
+        }
+    }
+    for (name, value) in &cfg.env {
+        env.insert(name.clone(), value.clone());
+    }
+    env
 }
 
 /// The whole config file: servers plus raw `subagents` entries (the
@@ -196,6 +251,10 @@ impl StdioMcpServer {
     /// Spawn the child and run the `initialize` handshake. Every
     /// failure path stops the child before returning — no half-alive
     /// connections linger.
+    ///
+    /// The child's environment comes from [`child_env`], not from an
+    /// implicit inheritance: an MCP server is third-party code and gets
+    /// an allowlist, not the host's whole environment.
     pub fn spawn(
         name: &str,
         cfg: &McpServerConfig,
@@ -203,7 +262,13 @@ impl StdioMcpServer {
     ) -> Result<Arc<Self>, String> {
         let mut child = Command::new(&cfg.command)
             .args(&cfg.args)
-            .envs(&cfg.env)
+            .env_clear()
+            .envs(child_env(cfg))
+            // The child's working directory is the run's workspace
+            // (the detached run's cwd), or the configured one. Without
+            // this a server's relative paths land wherever the host
+            // happened to be.
+            .current_dir(cfg.cwd.as_deref().unwrap_or("."))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -621,5 +686,78 @@ mod tests {
             assert!(config_path().unwrap().ends_with("mcp.json"));
             assert!(config_path().unwrap().starts_with(root));
         }
+    }
+
+    fn config(json: &str) -> McpServerConfig {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn a_child_inherits_nothing_by_default() {
+        // The bug this pins: `Command::envs(&cfg.env)` used to *add* to
+        // the inherited environment, so every third-party server got
+        // the host's whole environment, credentials included.
+        let cfg = config(r#"{"command": "x", "args": [], "env": {"MODE": "test"}}"#);
+        let env = child_env(&cfg);
+        assert_eq!(env.get("MODE").map(String::as_str), Some("test"));
+        assert_eq!(
+            env.len(),
+            1,
+            "no host variable rides along: {keys:?}",
+            keys = env.keys().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn only_the_named_variables_are_inherited() {
+        std::env::set_var("PRISM_MCP_TEST_VALUE", "secret-ish");
+        let cfg = config(
+            r#"{"command": "x", "inheritEnvList": ["PRISM_MCP_TEST_VALUE"]}"#,
+        );
+        let env = child_env(&cfg);
+        assert_eq!(
+            env.get("PRISM_MCP_TEST_VALUE").map(String::as_str),
+            Some("secret-ish")
+        );
+        assert_eq!(env.len(), 1);
+        std::env::remove_var("PRISM_MCP_TEST_VALUE");
+    }
+
+    #[test]
+    fn an_unset_name_is_not_invented_when_inheriting() {
+        let cfg = config(r#"{"command": "x", "inheritEnvList": ["PRISM_MCP_NOT_SET"]}"#);
+        assert!(child_env(&cfg).is_empty());
+    }
+
+    #[test]
+    fn inherit_env_grants_everything_the_config_does_not_override() {
+        let cfg = config(r#"{"command": "x", "inheritEnv": true, "env": {"MODE": "x"}}"#);
+        let env = child_env(&cfg);
+        assert!(env.contains_key("PATH"), "a server that opts in gets PATH");
+        assert_eq!(env.get("MODE").map(String::as_str), Some("x"));
+    }
+
+    #[test]
+    fn the_config_env_wins_over_an_inherited_value() {
+        std::env::set_var("PRISM_MCP_MODE", "host");
+        let cfg = config(
+            r#"{"command": "x", "inheritEnvList": ["PRISM_MCP_MODE"], "env": {"PRISM_MCP_MODE": "config"}}"#,
+        );
+        assert_eq!(
+            child_env(&cfg).get("PRISM_MCP_MODE").map(String::as_str),
+            Some("config")
+        );
+        std::env::remove_var("PRISM_MCP_MODE");
+    }
+
+    #[test]
+    fn a_config_can_pin_the_child_directory() {
+        // Absent means "where the host already is", which for a detached
+        // run is the run's workspace.
+        assert_eq!(config(r#"{"command": "x"}"#).cwd, None);
+        assert_eq!(
+            config(r#"{"command": "x", "cwd": "/srv/tools"}"#).cwd.as_deref(),
+            Some("/srv/tools")
+        );
     }
 }

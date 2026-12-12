@@ -36,6 +36,7 @@ fn handshake_tools_and_calls_against_a_real_child() {
                 command: "node".into(),
                 args: vec![server_path().to_string_lossy().into()],
                 env: Default::default(),
+                ..Default::default()
             },
         )]
         .into_iter()
@@ -100,6 +101,7 @@ fn dead_and_hung_servers_are_reported_not_fatal() {
                     command: "prism-definitely-not-a-binary-xyz".into(),
                     args: Vec::new(),
                     env: Default::default(),
+                    ..Default::default()
                 },
             ),
             (
@@ -108,6 +110,7 @@ fn dead_and_hung_servers_are_reported_not_fatal() {
                     command: "node".into(),
                     args: vec![server_path().to_string_lossy().into()],
                     env: Default::default(),
+                    ..Default::default()
                 },
             ),
         ]
@@ -140,6 +143,7 @@ fn a_hung_server_times_out_and_ends_up_dead() {
             command: "sleep".into(),
             args: vec!["30".into()],
             env: Default::default(),
+            ..Default::default()
         },
         Duration::from_millis(300),
     );
