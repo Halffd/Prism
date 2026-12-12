@@ -65,6 +65,13 @@ pub struct NetworkPolicy {
 
 impl NetworkPolicy {
     /// Whether an egress host is allowed.
+    ///
+    /// This is the policy predicate callers are expected to consult.
+    /// NOTE: no enforcement path currently calls it — only
+    /// `mode == Blocked` reaches seccomp, which denies internet socket
+    /// creation wholesale and never distinguishes hosts. That makes this
+    /// the defined boundary a future per-host egress tool must implement
+    /// against, not a live filter.
     pub fn permits(&self, host: &str) -> bool {
         match self.mode {
             NetworkMode::AllowAll => true,
@@ -129,6 +136,9 @@ pub fn parse_policy(json: &str) -> Result<SandboxPolicy, String> {
 }
 
 /// Policy → enforceable form. Pure: identical on desktop and WASM.
+/// The merged denylist keeps first-occurrence order and drops
+/// duplicates: it is a substring-match set, so a repeat entry can only
+/// re-report the same rejection.
 pub fn resolve_policy(policy: &SandboxPolicy) -> ResolvedSandbox {
     let workspace_roots: Vec<PathBuf> = if policy.workspace_roots.is_empty() {
         vec![PathBuf::from(".")]
@@ -136,14 +146,15 @@ pub fn resolve_policy(policy: &SandboxPolicy) -> ResolvedSandbox {
         policy.workspace_roots.iter().map(PathBuf::from).collect()
     };
     let denylist: Vec<String> = if policy.admin_denylist_replaces {
-        policy.admin_command_denylist.clone()
+        dedup_denylist(policy.admin_command_denylist.iter().cloned())
     } else {
-        policy
-            .admin_command_denylist
-            .iter()
-            .cloned()
-            .chain(BUILTIN_COMMAND_DENYLIST.iter().map(|s| s.to_string()))
-            .collect()
+        dedup_denylist(
+            policy
+                .admin_command_denylist
+                .iter()
+                .cloned()
+                .chain(BUILTIN_COMMAND_DENYLIST.iter().map(|s| s.to_string())),
+        )
     };
     ResolvedSandbox {
         mode: policy.mode,
@@ -157,6 +168,17 @@ pub fn resolve_policy(policy: &SandboxPolicy) -> ResolvedSandbox {
         admin_command_denylist: denylist,
         admin_denylist_replaces: policy.admin_denylist_replaces,
     }
+}
+
+/// Denylist entries minus repeats, order preserved.
+fn dedup_denylist(entries: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen: Vec<String> = Vec::new();
+    for entry in entries {
+        if !seen.contains(&entry) {
+            seen.push(entry);
+        }
+    }
+    seen
 }
 
 // ---- spawn outcomes ----------------------------------------------------------
@@ -857,5 +879,509 @@ impl crate::agent::Tool for GuardedShellTool {
             return outcome_str(&SpawnOutcome::Rejected { reason });
         }
         outcome_str(&spawn_sandboxed(&self.res, "/bin/sh", &["-c", cmd]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Parse a policy the way the helper's `--policy <POLICY>` file
+    /// does; a broken fixture is a test bug, not a skip.
+    fn policy(json: &str) -> SandboxPolicy {
+        parse_policy(json).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    fn resolved(json: &str) -> ResolvedSandbox {
+        resolve_policy(&policy(json))
+    }
+
+    /// A policy with an explicit write root and no admin denylist.
+    fn workspace_policy(root: &str) -> ResolvedSandbox {
+        resolved(&format!(r#"{{"workspace_roots": ["{root}"]}}"#))
+    }
+
+    // ---- shell guard --------------------------------------------------------
+
+    #[test]
+    fn guard_allows_ordinary_commands() {
+        let res = workspace_policy("/work");
+        for cmd in ["ls -la", "echo hi", "cat file.txt", "make -j8 all"] {
+            assert_eq!(shell_guard(&res, cmd), Ok(()), "{cmd} should be allowed");
+        }
+    }
+
+    #[test]
+    fn guard_denies_builtin_and_admin_denylist_entries() {
+        // Built-in entry: every policy carries `BUILTIN_COMMAND_DENYLIST`
+        // unless `admin_denylist_replaces`, so `sudo` is always checked.
+        let builtin = workspace_policy("/work");
+        let err = shell_guard(&builtin, "sudo ls").unwrap_err();
+        assert!(err.contains("not_allowed_commands"), "{err}");
+        assert!(err.contains("sudo "), "{err}");
+        assert!(shell_guard(&builtin, "ls").is_ok());
+
+        // Admin entries merge in and are matched the same way.
+        let admin = resolved(
+            r#"{"workspace_roots": ["/work"],
+                 "admin_command_denylist": ["rm -rf ", "curl "]}"#,
+        );
+        assert!(shell_guard(&admin, "rm -rf /tmp/x").is_err());
+        assert!(shell_guard(&admin, "curl https://example.com").is_err());
+        // …and do not hide the built-in: they merge by default.
+        assert!(shell_guard(&admin, "sudo rm -rf /").is_err());
+    }
+
+    #[test]
+    fn guard_matches_the_denied_word_inside_quotes() {
+        // DOCUMENTED CURRENT BEHAVIOR: the denylist is a substring match
+        // over the whole command text (the daemon's `not_allowed_commands`
+        // semantics), so quoting does not launder a denied word — `echo
+        // "sudo ls"` is rejected even though a real shell would only
+        // print it. Fail-closed on purpose: the guard is a text rejector,
+        // not a shell evaluator.
+        let res = workspace_policy("/work");
+        assert!(shell_guard(&res, r#"echo "sudo ls""#).is_err());
+        assert!(shell_guard(&res, "sh -c 'sudo ls'").is_err());
+    }
+
+    #[test]
+    fn builtin_entry_requires_its_trailing_space() {
+        // The built-in entry is `"sudo "` *with* the space, so the bare
+        // word `sudo` is not a substring hit. DOCUMENTED current
+        // behavior: an admin policy is expected to list `sudo` without
+        // the trailing space when it wants the bare word caught.
+        let res = workspace_policy("/work");
+        assert_eq!(shell_guard(&res, "sudo"), Ok(()));
+        assert!(shell_guard(&res, "sudo -i").is_err());
+    }
+
+    #[test]
+    fn guard_accepts_malformed_and_empty_input() {
+        // Malformed text is not a rejection: the guard is a textual
+        // rejector with no shell grammar, so it only ever *denies* what
+        // matches a denylist entry or names an outside absolute path.
+        let res = workspace_policy("/work");
+        for cmd in ["", "   ", "\t\n", "|", ">>", "&& ||", "'unclosed", "a\"b"] {
+            assert_eq!(shell_guard(&res, cmd), Ok(()), "{cmd:?} should be allowed");
+        }
+    }
+
+    #[test]
+    fn guard_passes_relative_traversal_landlock_is_the_backstop() {
+        // DOCUMENTED CURRENT BEHAVIOR (known gap, ticket 2.3 phase 2):
+        // the guard only inspects tokens that start with `/`, so
+        // `~/../../etc/passwd` and `../../etc/passwd` sail through it.
+        // The enforcement backstop is Landlock: the child can only write
+        // inside `workspace_roots` no matter which relative path it
+        // names. No test here asserts enforcement — this asserts the
+        // guard's limit so the backstop is not assumed away.
+        let res = workspace_policy("/work");
+        for cmd in [
+            "../../etc/passwd",
+            "~/../../etc/passwd",
+            "cat ~/../../etc/shadow",
+            "cd ../../ && ./evil",
+        ] {
+            assert_eq!(shell_guard(&res, cmd), Ok(()), "{cmd} is not caught statically");
+        }
+    }
+
+    #[test]
+    fn guard_rejects_absolute_paths_outside_the_workspace() {
+        let res = workspace_policy("/work");
+        let err = shell_guard(&res, "cat /etc/passwd").unwrap_err();
+        assert!(err.contains("outside the sandbox workspace"), "{err}");
+        assert!(err.contains("/etc/passwd"), "{err}");
+        assert!(shell_guard(&res, "ls /usr/bin").is_err());
+        // The check is per-token: a benign flag does not launder it.
+        assert!(shell_guard(&res, "tar -czf /work/out.tgz /etc").is_err());
+    }
+
+    #[test]
+    fn guard_accepts_absolute_paths_inside_the_workspace() {
+        let res = resolved(
+            r#"{"workspace_roots": ["/work", "/work/nested"]}"#,
+        );
+        assert_eq!(shell_guard(&res, "cat /work/a.txt"), Ok(()));
+        assert_eq!(shell_guard(&res, "ls /work/nested/deep"), Ok(()));
+        // A root itself, and a root with a trailing slash, are inside.
+        assert_eq!(shell_guard(&res, "ls /work"), Ok(()));
+        // A root written with a trailing slash still matches its children.
+        let slash = workspace_policy("/work/");
+        assert_eq!(shell_guard(&slash, "ls /work/a.txt"), Ok(()));
+        // A sibling that merely shares the prefix is outside.
+        assert!(shell_guard(&res, "ls /work-elsewhere").is_err());
+        // …and a token is compared verbatim: `/work/a/../../../etc` still
+        // *starts with* the root, so it passes the guard. DOCUMENTED current
+        // behavior — the token is not normalized, which is the same gap as
+        // the relative-traversal case below, with Landlock as the backstop.
+        assert_eq!(shell_guard(&res, "ls /work/a.txt/../../../etc"), Ok(()));
+    }
+
+    #[test]
+    fn guard_rejects_every_absolute_path_when_the_root_is_relative() {
+        // The default policy has no workspace roots, which resolves to
+        // `"."` — and a relative root cannot contain an absolute path.
+        let res = resolved("{}");
+        assert_eq!(res.workspace_roots, vec![PathBuf::from(".")]);
+        assert!(shell_guard(&res, "ls /etc/passwd").is_err());
+        assert_eq!(shell_guard(&res, "ls ./file"), Ok(()));
+    }
+
+    #[test]
+    fn guard_ignores_read_only_roots() {
+        // `read_allowlist_paths` never widens the guard: only write
+        // roots may be named with an absolute path, matching the
+        // Landlock split (read roots get no write/make grants).
+        let res = resolved(
+            r#"{"workspace_roots": ["/work"],
+                 "read_allowlist_paths": ["/data"]}"#,
+        );
+        assert_eq!(res.read_roots, vec![PathBuf::from("/data")]);
+        assert_eq!(shell_guard(&res, "cat /work/x"), Ok(()));
+        assert!(shell_guard(&res, "cat /data/x").is_err());
+    }
+
+    #[test]
+    fn guard_never_touches_the_filesystem() {
+        // The guard is lexical, so existence is decided later — by
+        // `linux::build_ruleset`, which must fail for a root it cannot
+        // canonicalize (never silently widen). A path that does not
+        // exist yet is therefore accepted here.
+        let res = workspace_policy("/work");
+        assert_eq!(shell_guard(&res, "cat /work/not-created-yet.txt"), Ok(()));
+        assert_eq!(shell_guard(&res, "cat relative/missing.txt"), Ok(()));
+    }
+
+    #[test]
+    fn guard_ignores_tokens_shorter_than_a_path() {
+        // Length < 2 skips the check, so a lone `/` escapes the branch —
+        // DOCUMENTED: `ls /` passes the guard and only Landlock keeps
+        // the child out; this branch is a heuristic against *named*
+        // escapes (`/etc/passwd`), not a path existence check.
+        let res = workspace_policy("/work");
+        assert_eq!(shell_guard(&res, "ls /"), Ok(()));
+        // A single-character token cannot be a real path reference.
+        assert_eq!(shell_guard(&res, "ls x"), Ok(()));
+        // Absolute paths outside the workspace are rejected whatever the
+        // token length.
+        assert!(shell_guard(&res, "ls /x").is_err());
+        // Quoting and a `path=` prefix are stripped before the check, so
+        // neither launders an inside path into a rejection.
+        assert_eq!(shell_guard(&res, r#"cat /work/a.txt"#), Ok(()));
+        assert_eq!(shell_guard(&res, r#"cat "path=/work/a.txt""#), Ok(()));
+    }
+
+    // ---- denylist merge ----------------------------------------------------
+
+    #[test]
+    fn denylist_merges_the_builtin_defaults_by_default() {
+        let res = resolved(
+            r#"{"admin_command_denylist": ["shutdown", "reboot"]}"#,
+        );
+        assert_eq!(
+            res.admin_command_denylist,
+            vec![
+                "shutdown".to_string(),
+                "reboot".to_string(),
+                "sudo ".to_string()
+            ]
+        );
+        // An admin entry that repeats the built-in merges to one entry.
+        let overlap = resolved(r#"{"admin_command_denylist": ["sudo ", "shutdown"]}"#);
+        assert_eq!(
+            overlap.admin_command_denylist,
+            vec!["sudo ".to_string(), "shutdown".to_string()]
+        );
+    }
+
+    #[test]
+    fn denylist_replaces_the_defaults_when_asked() {
+        let res = resolved(
+            r#"{"admin_denylist_replaces": true,
+                 "admin_command_denylist": ["shutdown"]}"#,
+        );
+        assert_eq!(res.admin_command_denylist, vec!["shutdown".to_string()]);
+        // With the built-in gone, `sudo` is no longer a denylist hit —
+        // the admin opted out of the defaults, which is why this flag is
+        // a policy decision rather than a default.
+        assert_eq!(shell_guard(&res, "sudo ls"), Ok(()));
+        assert!(shell_guard(&res, "shutdown now").is_err());
+        // An empty admin denylist plus the replace flag leaves the guard
+        // with nothing to match, which is exactly what was asked for.
+        let cleared = resolved(
+            r#"{"admin_denylist_replaces": true,
+                 "workspace_roots": ["/work"]}"#,
+        );
+        assert!(cleared.admin_command_denylist.is_empty());
+        assert_eq!(shell_guard(&cleared, "sudo ls"), Ok(()));
+    }
+
+    #[test]
+    fn denylist_dedupes_repeated_entries() {
+        let res = resolved(
+            r#"{"admin_command_denylist": ["rm -rf ", "rm -rf ", "sudo ", "shutdown", "sudo "]}"#,
+        );
+        assert_eq!(
+            res.admin_command_denylist,
+            vec![
+                "rm -rf ".to_string(),
+                "sudo ".to_string(),
+                "shutdown".to_string()
+            ]
+        );
+        // Dedupe keeps first-occurrence order, so the first matching
+        // entry remains the one reported.
+        let err = shell_guard(&res, "sudo rm -rf /").unwrap_err();
+        assert!(err.contains("rm -rf "), "{err}");
+        let replaced = resolved(
+            r#"{"admin_denylist_replaces": true,
+                 "admin_command_denylist": ["x", "x", "x"]}"#,
+        );
+        assert_eq!(replaced.admin_command_denylist, vec!["x".to_string()]);
+    }
+
+    // ---- network policy ----------------------------------------------------
+
+    #[test]
+    fn network_policy_allows_everything_in_allow_all_mode() {
+        let res = resolved(r#"{"network": {"mode": "allow_all", "allowlist": []}}"#);
+        assert_eq!(res.network.mode, NetworkMode::AllowAll);
+        for host in [
+            "example.com",
+            "evil.example.net",
+            "169.254.169.254",
+            "localhost",
+        ] {
+            assert!(res.network.permits(host), "{host} should be permitted");
+        }
+        // Allow-all also ignores the allowlist entirely.
+        let with_list = NetworkPolicy {
+            mode: NetworkMode::AllowAll,
+            allowlist: vec!["example.com".to_string()],
+        };
+        assert!(with_list.permits("not-example.com"));
+    }
+
+    #[test]
+    fn network_policy_blocked_denies_by_default() {
+        let res = resolved(r#"{"network": {"mode": "blocked", "allowlist": []}}"#);
+        assert_eq!(res.network.mode, NetworkMode::Blocked);
+        assert!(!res.network.permits("example.com"));
+        // The `{}` default is allow-all, not blocked.
+        let defaulted = resolved("{}");
+        assert_eq!(defaulted.network.mode, NetworkMode::AllowAll);
+        assert!(defaulted.network.permits("example.com"));
+    }
+
+    #[test]
+    fn network_policy_allowlist_matches_exactly() {
+        let res = resolved(
+            r#"{"network": {"mode": "blocked", "allowlist": ["example.com", "nim.sh"]}}"#,
+        );
+        assert!(res.network.permits("example.com"));
+        assert!(res.network.permits("nim.sh"));
+        assert!(!res.network.permits("notexample.com"));
+        assert!(!res.network.permits("example.com.evil.net"));
+        assert!(!res.network.permits("sub.example.com"));
+    }
+
+    #[test]
+    fn network_policy_wildcard_matches_subdomains_and_the_apex() {
+        let res = resolved(
+            r#"{"network": {"mode": "blocked", "allowlist": ["*.example.com"]}}"#,
+        );
+        assert!(res.network.permits("example.com"));
+        assert!(res.network.permits("a.example.com"));
+        assert!(res.network.permits("deep.nested.example.com"));
+        assert!(!res.network.permits("example.com.evil.net"));
+        assert!(!res.network.permits("notexample.com"));
+    }
+
+    #[test]
+    fn network_policy_ignores_ports_in_host_port_forms() {
+        // `host:port` is accepted on both sides, but only the host part
+        // is compared — DOCUMENTED: the port in an allowlist entry (or
+        // in the requested host) never narrows the match. A future
+        // per-port egress tool is what would give the port meaning.
+        let res = resolved(
+            r#"{"network": {"mode": "blocked", "allowlist": ["example.com:443"]}}"#,
+        );
+        assert!(res.network.permits("example.com"));
+        assert!(res.network.permits("example.com:8443"));
+        assert!(!res.network.permits("other.com:443"));
+        // …and a port with no allowlist entry still matches the bare host.
+        let bare = resolved(
+            r#"{"network": {"mode": "blocked", "allowlist": ["example.com"]}}"#,
+        );
+        assert!(bare.network.permits("example.com:443"));
+    }
+
+    #[test]
+    fn network_policy_matching_is_case_insensitive() {
+        let res = resolved(
+            r#"{"network": {"mode": "blocked", "allowlist": ["Example.COM", "*.MiXeD.org"]}}"#,
+        );
+        assert!(res.network.permits("example.com"));
+        assert!(res.network.permits("EXAMPLE.com"));
+        assert!(res.network.permits("host.mixed.ORG"));
+        assert!(!res.network.permits("example.org"));
+    }
+
+    #[test]
+    fn network_policy_rejects_hosts_not_on_the_list() {
+        let res = resolved(
+            r#"{"network": {"mode": "blocked", "allowlist": ["example.com", "nim.sh"]}}"#,
+        );
+        for host in [
+            "nim.sh.evil.net",
+            "xnim.sh",
+            "example.co",
+            "127.0.0.1",
+            "metadata.google.internal",
+        ] {
+            assert!(!res.network.permits(host), "{host} must not be permitted");
+        }
+    }
+
+    // ---- policy shape ------------------------------------------------------
+
+    #[test]
+    fn policy_defaults_round_trip_from_empty_json() {
+        // `#[serde(default)]` on `SandboxPolicy` is the helper's contract:
+        // a policy file missing every field still parses.
+        let p = policy("{}");
+        assert_eq!(p.mode, SandboxingMode::Off);
+        assert_eq!(p.network.mode, NetworkMode::AllowAll);
+        assert!(p.admin_command_denylist.is_empty());
+        assert!(!p.admin_denylist_replaces);
+        assert!(p.workspace_roots.is_empty());
+        assert!(p.read_allowlist_paths.is_empty());
+
+        let res = resolve_policy(&p);
+        assert_eq!(res.mode, SandboxingMode::Off);
+        assert_eq!(res.workspace_roots, vec![PathBuf::from(".")]);
+        assert_eq!(res.admin_command_denylist, vec!["sudo ".to_string()]);
+        // Partial files fill the rest from defaults.
+        let partial = policy(r#"{"mode": "strict", "network": {"mode": "blocked"}}"#);
+        assert_eq!(partial.mode, SandboxingMode::Strict);
+        assert_eq!(partial.network.mode, NetworkMode::Blocked);
+        assert_eq!(partial.workspace_roots, Vec::<String>::new());
+    }
+
+    #[test]
+    fn policy_parse_rejects_malformed_json() {
+        let err = parse_policy("{ not json").unwrap_err();
+        assert!(err.starts_with("policy parse:"), "{err}");
+        // A wrong field *type* is the same failure, not a silent default.
+        assert!(parse_policy(r#"{"workspace_roots": "/work"}"#).is_err());
+        assert!(parse_policy("").is_err());
+    }
+
+    #[test]
+    fn resolve_maps_read_allowlist_paths_to_read_roots() {
+        let res = resolved(
+            r#"{"workspace_roots": ["/work"],
+                 "read_allowlist_paths": ["/data", "/more/data"]}"#,
+        );
+        assert_eq!(res.workspace_roots, vec![PathBuf::from("/work")]);
+        assert_eq!(
+            res.read_roots,
+            vec![PathBuf::from("/data"), PathBuf::from("/more/data")]
+        );
+        // Read roots are resolved verbatim (no lexical rewriting): the
+        // path is what the caller declared.
+        let rel = resolved(r#"{"read_allowlist_paths": ["./data"]}"#);
+        assert_eq!(rel.read_roots, vec![PathBuf::from("./data")]);
+    }
+
+    // ---- planning and preflight (no spawn, no network) ---------------------
+
+    #[test]
+    fn plan_spawn_off_mode_never_plans_enforcement() {
+        // Target-free: `off` is the one mode that needs no host probe
+        // result at all, so this holds identically on WASM.
+        let res = resolved("{}");
+        assert_eq!(plan_spawn(&res), Ok(SandboxUsed::Off));
+        let strict_off = resolved(r#"{"mode": "off", "network": {"mode": "blocked"}}"#);
+        assert_eq!(plan_spawn(&strict_off), Ok(SandboxUsed::Off));
+    }
+
+    #[test]
+    fn preflight_report_is_self_consistent() {
+        let r = preflight();
+        assert!(!r.notes.is_empty(), "preflight records how it probed");
+        // An ABI number only exists when the host supports Landlock.
+        assert_eq!(r.landlock_abi.is_some(), r.landlock_supported);
+    }
+
+    // The Landlock/seccomp/Strict/Auto cases below assert the *degradation*
+    // contract: on a host that supports Landlock they assert the enforced
+    // plan, and on one that does not they assert that `auto` records an
+    // `UnsandboxedFallback` instead of silently bypassing. Neither branch
+    // spawns a process or touches the network.
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn plan_spawn_strict_never_silently_degrades() {
+        let res = resolved(r#"{"mode": "strict", "network": {"mode": "blocked"}}"#);
+        let supported = preflight().landlock_supported;
+        match plan_spawn(&res) {
+            Ok(used) => {
+                assert!(supported, "strict must report `sandbox_unsupported` here");
+                assert_eq!(used, SandboxUsed::LandlockSeccomp);
+            }
+            Err(SpawnOutcome::SandboxUnsupported { reason }) => {
+                assert!(!supported, "host supports Landlock but strict was refused: {reason}");
+                assert!(reason.contains("strict"), "{reason}");
+                assert!(
+                    outcome_str(&SpawnOutcome::SandboxUnsupported { reason })
+                        .contains("sandbox_unsupported")
+                );
+            }
+            Err(other) => panic!("strict must not degrade to {other:?}"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn plan_spawn_auto_degrades_with_a_recorded_fallback() {
+        let blocked = resolved(
+            r#"{"mode": "auto", "network": {"mode": "blocked"}, "workspace_roots": ["/work"]}"#,
+        );
+        let plain = resolved(r#"{"mode": "auto", "workspace_roots": ["/work"]}"#);
+        let supported = preflight().landlock_supported;
+        match plan_spawn(&blocked) {
+            // Supported host: network-blocked runs get seccomp too.
+            Ok(SandboxUsed::LandlockSeccomp) => assert!(supported),
+            // Unsupported host: `auto` falls back and *records* it —
+            // the fallback is named in the outcome, never silent.
+            Ok(SandboxUsed::UnsandboxedFallback) => {
+                assert!(!supported);
+                assert_eq!(plan_spawn(&plain), Ok(SandboxUsed::UnsandboxedFallback));
+            }
+            other => panic!("auto must plan a sandbox or a recorded fallback, got {other:?}"),
+        }
+        // With networking open, a supported host plans Landlock alone.
+        if supported {
+            assert_eq!(plan_spawn(&plain), Ok(SandboxUsed::Landlock));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ruleset_setup_fails_for_a_missing_workspace_root() {
+        // The guard cannot see the filesystem, so the "never widen" rule
+        // lives here: a workspace root that cannot be canonicalized is a
+        // required grant and fails the setup instead of being skipped.
+        // `rustc` has no reason to run this on a host without Landlock,
+        // but the canonicalize branch is host-independent.
+        let res = resolved(
+            r#"{"workspace_roots": ["/prism/definitely/not/here"]}"#,
+        );
+        let err = linux::build_ruleset(&res).unwrap_err();
+        assert!(err.contains("required"), "{err}");
+        assert!(err.contains("/prism/definitely/not/here"), "{err}");
     }
 }

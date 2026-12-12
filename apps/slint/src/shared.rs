@@ -619,9 +619,11 @@ mod agent_integration {
             return;
         }
         let surface = prism_core::mcp::McpSurface::connect(&file, Duration::from_secs(10));
-        for tool in &surface.tools {
-            reg.register(tool.clone());
-        }
+        // Foreign tools: Ask by default. A persisted override in
+        // settings can raise a specific tool to Allow (see
+        // `apply_persisted_permissions`), which is the only way one
+        // gets Allow.
+        reg.register_mcp_tools(surface.tools.iter().cloned());
         if !surface.tools.is_empty() {
             let _ = tx.send(AgentEvent::Notice(format!(
                 "mcp: {} tool(s) registered from {} server config(s)",

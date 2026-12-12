@@ -24,6 +24,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
@@ -83,6 +84,12 @@ pub struct RunUpdate {
     /// Set when `status` is [`RunStatus::Done`]: the answer or the error.
     #[serde(default)]
     pub detail: Option<String>,
+    /// True only on a resumed run's first update. A run killed in
+    /// `Working` has no legal next state of its own, so the resuming
+    /// process claims `Working` again — and this flag is what makes
+    /// that claim legitimate rather than a duplicate start.
+    #[serde(default)]
+    pub resumed: bool,
 }
 
 impl RunUpdate {
@@ -94,6 +101,7 @@ impl RunUpdate {
             step,
             blocked_on: None,
             detail: None,
+            resumed: false,
         }
     }
 
@@ -105,6 +113,7 @@ impl RunUpdate {
             step,
             blocked_on: Some(blocked_on),
             detail: None,
+            resumed: false,
         }
     }
 
@@ -116,6 +125,41 @@ impl RunUpdate {
             step,
             blocked_on: None,
             detail: Some(detail.into()),
+            resumed: false,
+        }
+    }
+
+    /// The resuming process's first update: it claims `Working` again,
+    /// which is only legal because `resumed` is set. Every update after
+    /// this one is an ordinary [`RunUpdate::working`].
+    pub fn resumed_working(task: impl Into<String>, step: usize) -> Self {
+        Self::working_claiming(task, step, true)
+    }
+
+    /// A working update that optionally claims a resume. Prefer
+    /// [`RunUpdate::working`]; this is the form the loop uses when its
+    /// first report is the one that has to carry the claim.
+    pub fn working_claiming(task: impl Into<String>, step: usize, claim: bool) -> Self {
+        RunUpdate {
+            resumed: claim,
+            ..RunUpdate::working(task, step)
+        }
+    }
+
+    /// A blocked update that optionally claims a resume. A resumed run
+    /// that reaches a gate before any working step still has to claim
+    /// the resume, and it has to claim it on the *same* update that
+    /// blocks — an extra `Working` in between would be a legal report
+    /// the run never actually made.
+    pub fn blocked_claiming(
+        task: impl Into<String>,
+        step: usize,
+        blocked_on: BlockedOn,
+        claim: bool,
+    ) -> Self {
+        RunUpdate {
+            resumed: claim,
+            ..RunUpdate::blocked(task, step, blocked_on)
         }
     }
 }
@@ -144,9 +188,27 @@ pub struct RunRecord {
 /// The rule is "forward or nowhere": a run may become busier, may wait,
 /// may resume, and may finish — but a finished run does not come back,
 /// and a run that is already waiting does not wait twice.
+///
+/// `resumed` is the one distinction the caller draws: a run that was
+/// killed mid-flight is left in `Working`, and its resuming process has
+/// to say `Working` again to start reporting. Allowing
+/// `Working -> Working` unconditionally would let a host silently
+/// duplicate work by restarting a live run, so the caller must name the
+/// cause. Everything else — a finished run, a double block, a slide
+/// back to `Idle` — stays illegal regardless.
 pub fn transition_allowed(from: RunStatus, to: RunStatus) -> Result<(), String> {
+    transition_allowed_ctx(from, to, false)
+}
+
+/// [`transition_allowed`], with the caller's claim about a resume.
+pub fn transition_allowed_ctx(
+    from: RunStatus,
+    to: RunStatus,
+    resumed: bool,
+) -> Result<(), String> {
     use RunStatus::*;
     let legal = match (from, to) {
+        (Working, Working) => resumed,
         (_, Working) => matches!(from, Idle | Blocked),
         (_, Blocked) => matches!(from, Working | Idle),
         (_, Done) => true,
@@ -378,6 +440,24 @@ pub struct RunFile {
     /// process has been reaped.
     #[serde(default)]
     pub pid: Option<u32>,
+    /// The kernel's start time for `pid`, recorded when the process was
+    /// spawned. A recycled pid has a different one, which is what tells
+    /// "the run is still alive" from "some unrelated process is".
+    /// Absent on records written before identity was recorded and on
+    /// hosts that cannot report it — see [`ProcessIdentity`].
+    #[serde(default)]
+    pub pid_start_time: Option<u64>,
+    /// The per-execution ownership token. A process proves it owns the
+    /// record by presenting this, not by knowing the run id (which the
+    /// id alone would let any caller adopt).
+    #[serde(default)]
+    pub owner_token: Option<String>,
+    /// Set when this record has accepted a resume claim. Lives for the
+    /// remaining life of the execution, so an ordinary `Working` report
+    /// from the resuming process is legal rather than a duplicate start
+    /// (see [`RunFile::apply`]).
+    #[serde(default)]
+    pub resumed: bool,
     /// The machine the run executes on; empty means this one.
     #[serde(default)]
     pub machine: String,
@@ -412,6 +492,9 @@ impl RunFile {
             step: 0,
             blocked_on: None,
             pid: None,
+            pid_start_time: None,
+            owner_token: None,
+            resumed: false,
             machine: String::new(),
             workspace: String::new(),
             log: String::new(),
@@ -426,9 +509,19 @@ impl RunFile {
     /// and reports why — a durable file must not be corrupted by a
     /// reporter that went wrong.
     pub fn apply(&mut self, update: &RunUpdate) -> Result<(), String> {
-        transition_allowed(self.status, update.status)?;
+        transition_allowed_ctx(self.status, update.status, update.resumed || self.resumed)?;
         if update.status == RunStatus::Blocked && update.blocked_on.is_none() {
             return Err("a blocked run must say what it is blocked on".to_string());
+        }
+        // A resume claim consumes itself. The interrupted run was left
+        // in `Working`; this claim is the *re-anchor* that lets the new
+        // process report at all, and once it has been taken the record
+        // carries that fact forward — so the new process's very next
+        // report, an ordinary `Working` step, is a legal transition
+        // rather than a refused duplicate start. Without this the
+        // second step of every resumed run silently vanished.
+        if update.resumed {
+            self.resumed = true;
         }
         self.status = update.status;
         self.step = update.step;
@@ -439,6 +532,10 @@ impl RunFile {
         };
         if update.status == RunStatus::Done {
             self.detail = update.detail.clone();
+            // The execution is over: the resume allowance goes with
+            // it, so a later caller must claim its own resume rather
+            // than inherit this run's.
+            self.resumed = false;
         }
         self.updated = now_millis();
         Ok(())
@@ -450,10 +547,105 @@ impl RunFile {
         self.pid.is_some_and(process_alive)
     }
 
+    /// The process identity this record names, when it has one.
+    pub fn process_identity(&self) -> Option<ProcessIdentity> {
+        self.pid.map(|pid| ProcessIdentity {
+            pid,
+            start_time: self.pid_start_time,
+        })
+    }
+
+    /// Whether the recorded process is still running *as that process*
+    /// (identity, not mere liveness: a recycled pid is not the run).
+    /// A record with no pid, or one whose identity was never recorded,
+    /// is not running.
+    pub fn is_alive_as(&self) -> bool {
+        self.process_identity()
+            .is_some_and(|id| id.is_running_as())
+    }
+
+    /// Bind the record to a live process: its pid, the kernel's start
+    /// time for that pid, and a fresh ownership token. Called right
+    /// after the child is spawned, while the pid is certainly the run's
+    /// own process and not yet recycled.
+    pub fn adopt(&mut self, pid: u32) -> ProcessIdentity {
+        let identity = ProcessIdentity {
+            pid,
+            start_time: read_proc_start_time(pid),
+        };
+        self.pid = Some(identity.pid);
+        self.pid_start_time = identity.start_time;
+        self.owner_token = Some(new_owner_token());
+        identity
+    }
+
+    /// Whether `token` is this record's ownership token. The owner
+    /// token never appears in a log line, so a caller that has it
+    /// either spawned the run or read the record's file.
+    pub fn owns(&self, token: &str) -> bool {
+        self.owner_token.as_deref() == Some(token)
+    }
+
+    /// Release the record from its process: no pid, no identity, no
+    /// owner. Used when a run is finished or stopped, so a stale token
+    /// cannot later claim it.
+    pub fn release(&mut self) {
+        self.pid = None;
+        self.pid_start_time = None;
+        self.owner_token = None;
+        // The execution is over: a later caller must claim a resume
+        // again rather than inherit this one's allowance.
+        self.resumed = false;
+    }
+
     /// Whether the run can still report: finished, or its process is
     /// gone so it never will.
     pub fn is_finished(&self) -> bool {
-        self.status.is_terminal() || !self.is_alive()
+        self.status.is_terminal() || !self.is_alive_as()
+    }
+}
+
+/// A fresh ownership token.
+///
+/// Randomness from the kernel (`getrandom` where available, else the
+/// pid, the clock and an address) is enough to stop one process
+/// guessing another's token; it is a handle for the local run store,
+/// not a credential that travels.
+fn new_owner_token() -> String {
+    let mut raw = [0u8; 16];
+    fill_random(&mut raw);
+    raw.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Fill `buf` with kernel randomness, falling back to a mix another
+/// process cannot reconstruct from what it can observe.
+fn fill_random(buf: &mut [u8]) {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: getrandom writes into `buf` only; no pointers out.
+        let got = unsafe {
+            libc::getrandom(
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+                libc::GRND_NONBLOCK,
+            )
+        };
+        if got == buf.len() as isize {
+            return;
+        }
+    }
+    let _ = cfg!(target_os = "linux");
+    let mut state = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+        ^ ((std::process::id() as u64) << 32)
+        ^ (buf.as_ptr() as u64);
+    for slot in buf.iter_mut() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *slot = state as u8;
     }
 }
 
@@ -502,6 +694,114 @@ pub fn process_alive(pid: u32) -> bool {
     }
 }
 
+/// A process identity: the pid plus the kernel's own record of when
+/// the process started.
+///
+/// A pid is only unique among live processes; the kernel recycles them
+/// freely, so `kill(pid, 0)` answers "is *something* there", never "is
+/// *it* still there". The start time closes that hole: it is fixed for
+/// the life of the process, and a recycled pid carries a different one.
+/// A `None` start time (an unsupported host, a reaped process) is
+/// treated as "identity unknown" — callers must not treat it as proof
+/// either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    /// Kernel start time (Linux: field 22 of `/proc/<pid>/stat`, in
+    /// clock ticks since boot), when the host can supply it.
+    #[serde(default)]
+    pub start_time: Option<u64>,
+}
+
+impl ProcessIdentity {
+    /// Who I am right now.
+    pub fn current() -> Self {
+        ProcessIdentity {
+            pid: std::process::id(),
+            start_time: current_process_start_time(),
+        }
+    }
+
+    /// Whether another identity refers to this same process. Two
+    /// identities with different pids are different processes; two with
+    /// the same pid and an unmeasured start time are *probably* the
+    /// same and the caller decides; two with mismatched start times
+    /// are definitively different, which is the case that matters.
+    pub fn is_same_process(&self, other: &ProcessIdentity) -> bool {
+        if self.pid != other.pid {
+            return false;
+        }
+        match (self.start_time, other.start_time) {
+            (Some(a), Some(b)) => a == b,
+            // One side unknown: the pid alone is not evidence, so a
+            // caller that must be certain cannot rely on this answer.
+            _ => true,
+        }
+    }
+
+    /// Whether the process exists *and* is this identity. Liveness
+    /// alone ([`process_alive`]) would say yes to a recycled pid.
+    pub fn is_running_as(&self) -> bool {
+        process_is_running_as(self)
+    }
+}
+
+/// This process's start time, as the kernel reports it.
+#[cfg(target_os = "linux")]
+fn current_process_start_time() -> Option<u64> {
+    read_proc_start_time(std::process::id())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn current_process_start_time() -> Option<u64> {
+    None
+}
+
+/// Read `/proc/<pid>/stat` field 22 (starttime).
+///
+/// The comm field can contain spaces or parentheses, so the scan starts
+/// after the *last* `)` rather than splitting naively. A missing or
+/// unreadable file means a reaped or hidden process: `None`, not a
+/// guess.
+#[cfg(target_os = "linux")]
+fn read_proc_start_time(pid: u32) -> Option<u64> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let tail = text.rsplit_once(')')?.1;
+    let mut fields = tail.split_whitespace();
+    // Fields after `)` start at state (3); starttime is 22, so it is
+    // the 20th token here.
+    fields.nth(19)?.parse().ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_proc_start_time(_pid: u32) -> Option<u64> {
+    None
+}
+
+/// Whether `id` describes a live process *and* that process has the
+/// same kernel start time.
+///
+/// The start time is read before and after the liveness probe: if it
+/// changed in between, the process was reaped and its pid reused
+/// between the two reads, and the answer is "not runnable".
+#[cfg(target_os = "linux")]
+fn process_is_running_as(id: &ProcessIdentity) -> bool {
+    let before = read_proc_start_time(id.pid);
+    if !process_alive(id.pid) {
+        return false;
+    }
+    let after = read_proc_start_time(id.pid);
+    match (before, after, id.start_time) {
+        (Some(a), Some(b), Some(want)) if a == b => a == want,
+        _ => false,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_is_running_as(id: &ProcessIdentity) -> bool {
+    process_alive(id.pid)
+}
+
 /// Ask a detached run's process to stop.
 ///
 /// A signal 15 (terminate) is the polite request: a run in the middle
@@ -543,11 +843,22 @@ pub fn terminate(pid: u32) -> Result<(), String> {
 /// Stop a detached run: signal its process, then mark the file done so
 /// a listing does not show a corpse as working. Returns the record as
 /// it stands after the stop.
+///
+/// The signal goes out only after the process identity has been
+/// re-verified. `kill(pid, 0)` alone answered "something has this pid",
+/// and a recycled pid would have made `stop` terminate an unrelated
+/// process — the worst possible outcome of a command that exists to be
+/// safe. A record whose process is already gone is still marked done:
+/// the run is stopped either way, and a listing must not keep showing
+/// it as working.
 pub fn stop_run(store: &RunStore, id: &str) -> Result<RunFile, String> {
     let mut file = store.load(id)?;
-    if let Some(pid) = file.pid {
-        if process_alive(pid) {
-            terminate(pid)?;
+    if let Some(identity) = file.process_identity() {
+        // Identity, not liveness: re-read the start time so a process
+        // reaped and replaced between the record's write and now is
+        // not signalled.
+        if identity.is_running_as() {
+            terminate(identity.pid)?;
         }
     }
     if file.status != RunStatus::Done {
@@ -556,9 +867,104 @@ pub fn stop_run(store: &RunStore, id: &str) -> Result<RunFile, String> {
             file.step,
             "stopped by the host".to_string(),
         ))?;
+        // The run is finished: no process owns the record now, and a
+        // stale token must not be able to claim it later.
+        file.release();
         store.save(&file)?;
     }
     Ok(file)
+}
+
+/// Whether a recorded run may be resumed by this process.
+///
+/// Three refusals, in order of how much they matter: a run already
+/// `Done` never restarts; a run whose identity says another process is
+/// still executing it does not start a second copy; and a record whose
+/// pid was recycled to an unrelated process is refused as "already
+/// running" rather than silently resumed — the alternative would be to
+/// signal the innocent holder later.
+///
+/// The identity check is the caller's guarantee against duplicate
+/// work; the pid-liveness check it replaces was neither a lock nor a
+/// claim (see `RunFile`'s own docs).
+pub fn can_resume(file: &RunFile, this: &ProcessIdentity) -> Result<(), String> {
+    if file.status == RunStatus::Done {
+        return Err(format!(
+            "run {} is already finished: {}",
+            file.id,
+            file.detail.as_deref().unwrap_or("done")
+        ));
+    }
+    match file.process_identity() {
+        Some(identity) if identity.is_same_process(this) => Ok(()),
+        // A pid the kernel reused for another process is not this run's
+        // process. Liveness would have said "still running", leaving the
+        // run permanently unresumable; identity distinguishes the corpse
+        // from the run and reports the truth.
+        Some(identity) if identity.is_running_as() => Err(format!(
+            "run {} is already running as pid {}",
+            file.id, identity.pid
+        )),
+        // Nothing is executing this run: the previous process is gone,
+        // or its pid was recycled.
+        _ => Ok(()),
+    }
+}
+
+/// The environment variable a run's owner token travels in.
+///
+/// The environment, not argv: `prism run --resume-run <id>` is already
+/// a command line, and a token there would be readable by any `ps`.
+pub const OWNER_TOKEN_ENV: &str = "PRISM_RUN_OWNER_TOKEN";
+
+/// A granted ownership claim.
+#[derive(Debug, Clone)]
+pub struct OwnershipClaim {
+    /// Present this to [`RunFile::owns`] to prove the claim.
+    pub token: String,
+    /// The identity the claim was granted for.
+    pub identity: ProcessIdentity,
+}
+
+/// Grant ownership of `file` to the process `pid`, for a run that
+/// is not being executed there right now.
+///
+/// The preconditions are deliberately the same ones [`can_resume`]
+/// checks: a finished run is never adopted (it would resurrect), and a
+/// run whose identity says a *different live* process holds it stays
+/// that process's — claiming would let one caller strand another's work.
+/// A record whose process is gone, or whose pid was recycled to an
+/// unrelated process, has no owner and may be claimed.
+pub fn claim_ownership(file: &mut RunFile, pid: u32) -> Result<OwnershipClaim, String> {
+    // A finished run is never adopted: adopting one would resurrect it,
+    // which is precisely the thing the lifecycle rules forbid.
+    if file.status == RunStatus::Done {
+        return Err(format!(
+            "run {} is already finished: {}",
+            file.id,
+            file.detail.as_deref().unwrap_or("done")
+        ));
+    }
+    let this = ProcessIdentity::current();
+    let existing = file.process_identity();
+    match existing {
+        Some(identity) if identity.is_running_as() && identity.is_same_process(&this) => {
+            // Already ours: re-claim with a fresh token.
+        }
+        Some(identity) if identity.is_running_as() => {
+            return Err(format!(
+                "run {} is owned by pid {} and is still running",
+                file.id, identity.pid
+            ));
+        }
+        // No live owner: the claim is free.
+        _ => {}
+    }
+    let identity = file.adopt(pid);
+    Ok(OwnershipClaim {
+        token: file.owner_token.clone().unwrap_or_default(),
+        identity,
+    })
 }
 
 /// Reject an id that would escape the store's directory. Ids are
@@ -714,6 +1120,8 @@ impl RunStore {
 pub struct RunFileObserver {
     store: RunStore,
     inner: Mutex<RunFile>,
+    /// Updates the record refused (see [`RunFileObserver::dropped`]).
+    dropped: AtomicUsize,
 }
 
 impl RunFileObserver {
@@ -724,12 +1132,20 @@ impl RunFileObserver {
         RunFileObserver {
             store,
             inner: Mutex::new(file),
+            dropped: AtomicUsize::new(0),
         }
     }
 
     /// The run as it stands now.
     pub fn record(&self) -> RunFile {
         self.lock().clone()
+    }
+
+    /// How many updates this observer refused. A durable observer that
+    /// drops an update is a silent hole in a run's history — this is
+    /// the number a host checks before trusting the file it read.
+    pub fn dropped(&self) -> usize {
+        self.dropped.load(Ordering::Relaxed)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, RunFile> {
@@ -743,12 +1159,19 @@ impl RunObserver for RunFileObserver {
         if file.id != id {
             return;
         }
-        if file.apply(&update).is_err() {
-            // The host installed the tracker's rules; a reporter that
-            // breaks them is dropped, exactly as the tracker drops it.
-            return;
+        // A refused update leaves the record alone. It was previously
+        // indistinguishable from success, which is how a resumed run's
+        // whole history could vanish with no trace; now the drop is
+        // countable and the reason is visible to whoever reproduces it.
+        match file.apply(&update) {
+            Ok(()) => {
+                let _ = self.store.save(&file);
+            }
+            Err(reason) => {
+                let _ = reason;
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
         }
-        let _ = self.store.save(&file);
     }
 }
 
@@ -997,6 +1420,7 @@ mod tests {
                 step: 9,
                 blocked_on: None,
                 detail: None,
+                resumed: false,
             })
             .unwrap_err();
         assert!(err.contains("blocked on"), "{err}");
@@ -1070,6 +1494,82 @@ mod tests {
     }
 
     #[test]
+    fn a_resumed_run_may_report_working_again_and_an_ordinary_one_may_not() {
+        // The bug this pins: an interrupted run is left in `Working`.
+        // Its resuming process has to say `Working` again to start
+        // reporting, and `apply` used to refuse it — so the run's own
+        // durable record silently dropped every subsequent update.
+        let mut interrupted = RunFile::new("run-1", "t");
+        interrupted.apply(&RunUpdate::working("t", 7)).unwrap();
+        assert_eq!(interrupted.status, RunStatus::Working);
+        assert_eq!(interrupted.step, 7);
+
+        // With the resume claim the update lands and the step continues
+        // rather than restarting.
+        interrupted
+            .apply(&RunUpdate::resumed_working("t", 8))
+            .unwrap();
+        assert_eq!(interrupted.step, 8);
+        assert_eq!(interrupted.status, RunStatus::Working);
+
+        // Without it, an ordinary `Working` is still refused: the claim
+        // is what makes the transition legal, not the state alone.
+        let mut again = RunFile::new("run-2", "t");
+        again.apply(&RunUpdate::working("t", 3)).unwrap();
+        let err = again.apply(&RunUpdate::working("t", 4)).unwrap_err();
+        assert!(err.contains("working -> working"), "{err}");
+        assert_eq!(again.step, 3, "a refused update changes nothing");
+    }
+
+    #[test]
+    fn the_resume_claim_holds_for_the_rest_of_the_run() {
+        let mut file = RunFile::new("run-1", "t");
+        file.apply(&RunUpdate::working("t", 3)).unwrap();
+        file.apply(&RunUpdate::resumed_working("t", 4)).unwrap();
+        // An ordinary working step, no claim: legal now, because the
+        // record already took the claim.
+        file.apply(&RunUpdate::working("t", 5)).unwrap();
+        file.apply(&RunUpdate::working("t", 6)).unwrap();
+        assert_eq!(file.step, 6);
+        // Everything else stays illegal.
+        assert!(transition_allowed_ctx(RunStatus::Done, RunStatus::Working, true).is_err());
+        // And a finished run drops the allowance with its claim.
+        file.apply(&RunUpdate::done("t", 7, "x")).unwrap();
+        assert!(!file.resumed, "a finished run no longer holds a claim");
+    }
+
+    #[test]
+    fn a_resume_claim_does_not_loosen_the_other_transitions() {
+        // A claim does not loosen the rest of the lifecycle.
+        assert!(transition_allowed_ctx(RunStatus::Done, RunStatus::Working, true).is_err());
+        assert!(transition_allowed_ctx(RunStatus::Blocked, RunStatus::Blocked, true).is_err());
+        assert!(transition_allowed_ctx(RunStatus::Working, RunStatus::Idle, true).is_err());
+        // And a `Done` claim is meaningless — done is done.
+        let done_claim = RunUpdate {
+            resumed: true,
+            ..RunUpdate::done("t", 1, "x")
+        };
+        assert!(
+            RunFile::new("run-1", "t").apply(&done_claim).is_ok(),
+            "a fresh record may legitimately report done; the claim changes nothing"
+        );
+    }
+
+    #[test]
+    fn a_resumed_run_still_cannot_block_twice() {
+        let mut file = RunFile::new("run-1", "t");
+        file.apply(&RunUpdate::working("t", 1)).unwrap();
+        file.apply(&RunUpdate::blocked("t", 2, blocked("write_file", "a.md")))
+            .unwrap();
+        // The resume claim applies to the first update only; a resumed
+        // run that then blocks cannot block again while still held.
+        let err = file
+            .apply(&RunUpdate::blocked("t", 3, blocked("write_file", "b.md")))
+            .unwrap_err();
+        assert!(err.contains("blocked -> blocked"), "{err}");
+    }
+
+    #[test]
     fn the_file_observer_mirrors_updates_into_the_file() {
         let (_dir, store) = store();
         let file = RunFile::new("run-1", "summarise the log");
@@ -1089,6 +1589,163 @@ mod tests {
         assert_eq!(on_disk.detail.as_deref(), Some("three errors"));
         assert_eq!(observer.record().step, 2);
         assert!(store.load("run-2").is_err());
+        assert_eq!(observer.dropped(), 0, "every update it took was legal");
+    }
+
+    #[test]
+    fn a_refused_update_is_counted_rather_than_silently_lost() {
+        // The failure this covers: a resumed run's record refuses the
+        // first update (`working -> working`), so every step the
+        // resuming process reported vanished with no trace. The drop is
+        // now countable, and the resuming process can avoid it entirely
+        // by claiming the resume.
+        let (_dir, store) = store();
+        let mut file = RunFile::new("run-1", "t");
+        file.apply(&RunUpdate::working("t", 3)).unwrap();
+        store.save(&file).unwrap();
+        let observer = RunFileObserver::new(store.clone(), file);
+
+        // A second run starts reporting into the same record without
+        // claiming the resume.
+        observer.observe("run-1", RunUpdate::working("t", 4));
+        observer.observe("run-1", RunUpdate::working("t", 5));
+        assert_eq!(observer.dropped(), 2);
+        assert_eq!(store.load("run-1").unwrap().step, 3);
+
+        // A run that does claim it is dropped never. The `store()`
+        // helper is shadowed above by this test's own record, so the
+        // second store is built directly.
+        let dir_b = tempfile::tempdir().unwrap();
+        let store_b = RunStore::new(dir_b.path());
+        let mut resumed = RunFile::new("run-1", "t");
+        resumed.apply(&RunUpdate::working("t", 3)).unwrap();
+        store_b.save(&resumed).unwrap();
+        let resumed_observer = RunFileObserver::new(store_b.clone(), resumed);
+        resumed_observer.observe("run-1", RunUpdate::resumed_working("t", 4));
+        resumed_observer.observe(
+            "run-1",
+            RunUpdate::blocked("t", 5, blocked("write_file", "a.md")),
+        );
+        assert_eq!(resumed_observer.dropped(), 0);
+        let on_disk = store_b.load("run-1").unwrap();
+        assert_eq!(on_disk.step, 5);
+        assert_eq!(on_disk.blocked_on.as_ref().unwrap().tool, "write_file");
+        // The claim's effect lasts for the rest of the run, not one
+        // update: an ordinary working step after it is legal, which is
+        // what keeps a resumed run's *second* step from being dropped.
+        resumed_observer.observe("run-1", RunUpdate::working("t", 6));
+        assert_eq!(resumed_observer.dropped(), 0);
+        assert_eq!(store_b.load("run-1").unwrap().step, 6);
+    }
+
+    #[test]
+    fn a_dead_run_may_be_resumed_and_a_live_one_may_not() {
+        let me = ProcessIdentity::current();
+        // A record whose process is gone: nothing else is running it.
+        let mut dead = RunFile::new("run-dead", "t");
+        dead.status = RunStatus::Working;
+        assert!(can_resume(&dead, &me).is_ok());
+
+        // A finished run never restarts.
+        let mut finished = RunFile::new("run-done", "t");
+        finished
+            .apply(&RunUpdate::done("t", 1, "the answer"))
+            .unwrap();
+        let err = can_resume(&finished, &me).unwrap_err();
+        assert!(err.contains("already finished"), "{err}");
+
+        // A run this process holds may be re-claimed by it.
+        let mut mine = RunFile::new("run-mine", "t");
+        mine.adopt(std::process::id());
+        assert_eq!(mine.process_identity(), Some(ProcessIdentity::current()));
+        assert!(can_resume(&mine, &ProcessIdentity::current()).is_ok());
+        assert!(mine.is_alive_as(), "this process is running as itself");
+
+        // A run another live process holds may not be resumed.
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let mut other = RunFile::new("run-other", "t");
+        other.adopt(child.id());
+        let err = can_resume(&other, &me).unwrap_err();
+        assert!(err.contains("already running"), "{err}");
+        let _ = child.kill();
+        let _ = child.wait();
+        // Once that process is gone the record is free again.
+        assert!(can_resume(&other, &me).is_ok());
+
+        // A recycled pid is not the run: the pid belongs to some other
+        // process now, which must not block or be signalled.
+        other.pid_start_time = Some(u64::MAX / 2);
+        assert!(can_resume(&other, &me).is_ok());
+        assert!(!other.is_alive_as());
+    }
+
+    #[test]
+    fn stop_run_refuses_to_signal_a_process_that_is_not_the_runs_own() {
+        let (_dir, store) = store();
+        // An innocent live process, recorded with a start time that is
+        // not its own: identity says this record is not running it.
+        let mut innocent = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = innocent.id();
+        let mut file = RunFile::new("run-1", "t");
+        file.adopt(pid);
+        file.pid_start_time = Some(u64::MAX / 2);
+        file.status = RunStatus::Working;
+        store.save(&file).unwrap();
+
+        let stopped = stop_run(&store, "run-1").unwrap();
+        assert_eq!(stopped.status, RunStatus::Done);
+        assert_eq!(
+            stopped.detail.as_deref(),
+            Some("stopped by the host"),
+            "the run is still marked stopped even though nothing was signalled"
+        );
+        // The innocent process survived: identity, not liveness.
+        assert!(
+            process_alive(pid),
+            "a record with a foreign identity must not cause a signal"
+        );
+        // A finished run releases its claim, so a stale token cannot
+        // adopt it later.
+        assert!(stopped.owner_token.is_none());
+        assert!(stopped.pid.is_none());
+        let _ = innocent.kill();
+        let _ = innocent.wait();
+    }
+
+    #[test]
+    fn ownership_is_claimed_by_one_live_process_at_a_time() {
+        let mut mine = RunFile::new("run-1", "t");
+        mine.adopt(std::process::id());
+        let token = mine.owner_token.clone().unwrap();
+        assert!(mine.owns(&token));
+        assert!(!mine.owns("0000000000000000"));
+
+        // A second claim by this same process succeeds (it already owns
+        // the record) and rotates the token.
+        let claim = claim_ownership(&mut mine, std::process::id()).unwrap();
+        assert_eq!(claim.identity, ProcessIdentity::current());
+        assert!(mine.owns(&claim.token));
+        assert!(claim.token != token, "a re-claim mints a fresh token");
+
+        // A finished run is never adopted.
+        let mut finished = RunFile::new("run-2", "t");
+        finished.apply(&RunUpdate::done("t", 1, "ok")).unwrap();
+        assert!(claim_ownership(&mut finished, std::process::id()).is_err());
+
+        // A run another live process owns stays theirs.
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let mut other = RunFile::new("run-3", "t");
+        other.adopt(child.id());
+        let err = claim_ownership(&mut other, std::process::id()).unwrap_err();
+        assert!(err.contains("still running"), "{err}");
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]

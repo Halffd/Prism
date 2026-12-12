@@ -79,6 +79,14 @@ impl ToolRegistry {
     }
 
     /// Register a custom tool (extension point).
+    ///
+    /// Defaults to [`Permission::Allow`]: `register` is the extension
+    /// point for tools a surface wrote deliberately, and a surface that
+    /// forgets to set a level is one that wanted to run its own tool.
+    /// Foreign code — MCP servers, anything a configuration file pulls
+    /// in — must use [`ToolRegistry::register_with_permission`] with
+    /// [`Permission::Ask`] instead, so a third party never acquires
+    /// Allow by being registered.
     pub fn register(&self, tool: Arc<dyn Tool>) {
         let name = tool.name().to_string();
         self.tools.lock().unwrap().insert(name.clone(), tool);
@@ -87,6 +95,20 @@ impl ToolRegistry {
             .unwrap()
             .entry(name)
             .or_insert(Permission::Allow);
+    }
+
+    /// Register a tool with an explicit permission level, set under the
+    /// same lock as the tool entry so a run cannot observe the tool
+    /// before its level exists.
+    ///
+    /// This is the entry point for foreign tools: a level the surface
+    /// chooses, not a default the registry invents.
+    pub fn register_with_permission(&self, tool: Arc<dyn Tool>, level: Permission) {
+        let name = tool.name().to_string();
+        let mut tools = self.tools.lock().unwrap_or_else(|e| e.into_inner());
+        let mut permissions = self.permissions.lock().unwrap_or_else(|e| e.into_inner());
+        tools.insert(name.clone(), tool);
+        permissions.insert(name, level);
     }
 
     /// Set a tool's permission level.
@@ -117,6 +139,18 @@ impl ToolRegistry {
             .get(name)
             .copied()
             .unwrap_or(Permission::Allow)
+    }
+
+    /// Register MCP tools. Every tool from a third-party server enters
+    /// at [`Permission::Ask`] — a server's tool is foreign code the
+    /// user did not write, and its output is untrusted input. The
+    /// advertised `mcp__<server>__<tool>` name is the identity an
+    /// approval is recorded against, so a grant for one server's tool
+    /// cannot be reused for another's.
+    pub fn register_mcp_tools(&self, tools: impl IntoIterator<Item = Arc<dyn Tool>>) {
+        for tool in tools {
+            self.register_with_permission(tool, Permission::Ask);
+        }
     }
 
     /// Tool descriptions for the agent prompt, "- name: description".
@@ -411,6 +445,12 @@ pub fn run_with_strategy(
 ///   the tool and the argument — the "this agent needs you" signal;
 /// - `Done` once at the end, with the answer or the error.
 ///
+/// `resume_from` carries the step the previous execution reached, when
+/// this run continues one that was interrupted. The counter keeps
+/// counting from there rather than restarting at 1 — a host watching
+/// the step number must be able to tell progress from a replay. Pass0
+/// for a fresh run.
+///
 /// The observer is called from the loop's thread, so it must not block;
 /// a tracker write is the intended use.
 pub fn run_with_strategy_observed(
@@ -423,11 +463,58 @@ pub fn run_with_strategy_observed(
     id: &str,
     observer: &dyn crate::runs::RunObserver,
 ) -> AgentResult {
+    run_with_strategy_resuming(
+        task,
+        step_fn,
+        registry,
+        max_steps,
+        ask,
+        strategy,
+        id,
+        observer,
+        0,
+    )
+}
+
+/// [`run_with_strategy_observed`], continuing a run that was
+/// interrupted (see `resume_from`).
+///
+/// This is the resume entry point a detached process uses. The first
+/// status it reports is `resumed_working` rather than `working`: a run
+/// killed in mid-flight is left in `Working`, and without that claim
+/// the run's own record would reject the update as a duplicate start and
+/// silently drop every step the resumed process reports.
+pub fn run_with_strategy_resuming(
+    task: &str,
+    step_fn: &mut StepFn,
+    registry: &ToolRegistry,
+    max_steps: usize,
+    ask: &dyn Fn(&str, &str) -> bool,
+    strategy: AgentStrategy,
+    id: &str,
+    observer: &dyn crate::runs::RunObserver,
+    resume_from: usize,
+) -> AgentResult {
     use std::cell::Cell;
     use std::rc::Rc;
     // Both wrappers below share the counter, so a gate hold does not
-    // desynchronise the step number a surface shows.
-    let step = Rc::new(Cell::new(0usize));
+    // desynchronise the step number a surface shows. The baseline is
+    // the previous execution's step, so a resumed run's steps continue
+    // the sequence instead of restarting it.
+    let step = Rc::new(Cell::new(resume_from));
+
+    // The resume claim, consumed by whichever wrapper reports first.
+    //
+    // One shared flag, and one use: the first status a resumed run
+    // reports carries `resumed`, because a run killed mid-flight is left
+    // in `Working` and its own record refuses an ordinary `Working`
+    // update from the new process. Sharing the flag (rather than giving
+    // each wrapper its own) is what keeps the claim to exactly one
+    // update — the bug this replaces emitted it twice, which produced a
+    // `Blocked -> Blocked` the record refused mid-run.
+    let first_claim = Rc::new(Cell::new(resume_from > 0));
+    let step_first = first_claim.clone();
+    let ask_first = first_claim.clone();
 
     // The gate wrapper reports the hold and the release around the
     // host's own ask, so "blocked" is exactly the window a person is
@@ -438,13 +525,14 @@ pub fn run_with_strategy_observed(
         ask_step.set(n);
         observer.observe(
             id,
-            crate::runs::RunUpdate::blocked(
+            crate::runs::RunUpdate::blocked_claiming(
                 task,
                 n,
                 crate::runs::BlockedOn {
                     tool: tool.to_string(),
                     input: input.to_string(),
                 },
+                ask_first.replace(false),
             ),
         );
         let granted = ask(tool, input);
@@ -456,7 +544,11 @@ pub fn run_with_strategy_observed(
     let step_step = step.clone();
     let counting_step = move |system: &str, history: &[StepMessage]| -> Result<String, String> {
         step_step.set(step_step.get() + 1);
-        observer.observe(id, crate::runs::RunUpdate::working(task, step_step.get()));
+        let n = step_step.get();
+        observer.observe(
+            id,
+            crate::runs::RunUpdate::working_claiming(task, n, step_first.replace(false)),
+        );
         step_fn(system, history)
     };
     let mut boxed: Box<StepFn> = Box::new(counting_step);
@@ -991,6 +1083,78 @@ mod tests {
         assert_eq!(seen.len(), 1);
     }
 
+    /// Records every step number a loop reports, then forwards.
+    struct RecordingObserver<'a> {
+        inner: &'a dyn crate::runs::RunObserver,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+    }
+
+    impl crate::runs::RunObserver for RecordingObserver<'_> {
+        fn observe(&self, id: &str, update: crate::runs::RunUpdate) {
+            self.seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(update.step);
+            self.inner.observe(id, update);
+        }
+    }
+
+    #[test]
+    fn a_resumed_run_continues_the_step_counter_and_claims_the_resume() {
+        use crate::runs::{RunFile, RunFileObserver, RunObserver, RunStore, RunUpdate};
+        // A run interrupted at step 3. Its record is still in `Working`
+        // and must accept the resuming process's updates, and the steps
+        // must continue the sequence rather than restarting at 1.
+        let dir = tempfile::tempdir().unwrap();
+        let store = RunStore::new(dir.path());
+        let mut file = RunFile::new("run-1", "do it");
+        file.apply(&RunUpdate::working("do it", 3)).unwrap();
+        store.save(&file).unwrap();
+
+        let observer = RunFileObserver::new(store.clone(), file);
+        let reg = gated_registry();
+        let responses = [
+            r#"{"thought":"call it","action":"echo","action_input":"hi"}"#,
+            r#"{"thought":"done","action":"Final Answer","action_input":"done"}"#,
+        ];
+        let mut step = script_lines(&responses);
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<usize>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder = RecordingObserver {
+            inner: &observer as &dyn RunObserver,
+            seen: seen.clone(),
+        };
+
+        let result = run_with_strategy_resuming(
+            "do it",
+            &mut step,
+            &reg,
+            8,
+            &|_tool, _input| true,
+            AgentStrategy::React,
+            "run-1",
+            &recorder,
+            3,
+        );
+
+        assert_eq!(result.answer, "done");
+        // The counter continued past the interrupted run's last step
+        // (3): the first step here is 4, and the gate's own hold pushes
+        // it to 5 before the answer. The exact count is the loop's
+        // business; what matters is that nothing restarted at 1 and the
+        // durable record ends where the loop did.
+        let numbers = seen.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(numbers.first(), Some(&4), "the first step after the resume");
+        assert!(numbers.iter().all(|n| *n > 3), "nothing restarted at 1");
+        assert!(numbers.windows(2).all(|w| w[0] <= w[1]), "steps do not go backwards");
+        assert_eq!(
+            store.load("run-1").unwrap().step,
+            *numbers.last().unwrap(),
+            "the durable record ends where the loop's last report did"
+        );
+        assert_eq!(observer.dropped(), 0, "the record accepted every update");
+    }
+
     #[test]
     fn an_ungranted_gate_leaves_the_run_blocked_then_done() {
         use crate::runs::{BlockedOn, RunStatus, RunTracker};
@@ -1380,6 +1544,47 @@ mod tests {
             r.steps[0].observation
         );
         assert!(r.steps[0].observation.contains("reason: blocked by policy"));
+    }
+
+    #[test]
+    fn a_registered_tool_defaults_to_allow_and_an_explicit_level_wins() {
+        let reg = ToolRegistry::new();
+        reg.register(Arc::new(EchoTool));
+        // `register` is a surface's own extension point: Allow.
+        assert_eq!(reg.permission("echo"), Permission::Allow);
+
+        // `register_with_permission` sets the level under the same lock
+        // as the tool, so a foreign tool never sits unpermissioned.
+        let explicit = ToolRegistry::new();
+        explicit.register_with_permission(Arc::new(EchoTool), Permission::Ask);
+        assert_eq!(explicit.permission("echo"), Permission::Ask);
+        assert!(explicit.get("echo").is_some(), "the tool is registered too");
+
+        // MCP tools: every one is Ask, including several from the same
+        // server, because the advertised name — what an approval is
+        // recorded against — is per tool.
+        let mcp = ToolRegistry::new();
+        mcp.register_mcp_tools(vec![
+            Arc::new(EchoTool) as Arc<dyn Tool>,
+            Arc::new(CalculatorTool) as Arc<dyn Tool>,
+        ]);
+        assert_eq!(mcp.permission("echo"), Permission::Ask);
+        assert_eq!(mcp.permission("calculator"), Permission::Ask);
+        // A level the surface sets afterwards still wins.
+        mcp.set_permission("echo", Permission::Allow);
+        assert_eq!(mcp.permission("echo"), Permission::Allow);
+        let out = mcp.execute("echo", "hi", &|_tool, _input| false);
+        assert_eq!(out, "echo:hi");
+
+        // A granted ask runs; a refused one does not.
+        let ask = ToolRegistry::new();
+        ask.register_with_permission(Arc::new(EchoTool), Permission::Ask);
+        assert_eq!(ask.execute("echo", "hi", &|_t, _i| true), "echo:hi");
+        assert!(
+            ask.execute("echo", "hi", &|_t, _i| false)
+                .starts_with("[echo] Permission denied"),
+            "a refused ask does not run the tool"
+        );
     }
 
     #[test]

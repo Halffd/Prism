@@ -141,7 +141,12 @@ pub fn start_detached(
     let child = command
         .spawn()
         .map_err(|e| format!("could not start the detached run: {e}"))?;
-    file.pid = Some(child.id());
+    // Bind the record to the process that now owns it: pid, the
+    // kernel's start time for that pid, and a fresh owner token. All
+    // three are read here, while the pid is certainly this child and
+    // has not been recycled — a later `stop` or `resume` then compares
+    // identity instead of guessing from a bare pid.
+    file.adopt(child.id());
     store.save(&file)?;
     Ok(id)
 }
@@ -150,20 +155,19 @@ pub fn start_detached(
 /// print the transcript, exit with the run's verdict.
 pub fn resume_run(id: &str) -> anyhow::Result<()> {
     let store = open_store().map_err(anyhow::Error::msg)?;
-    let file = store.load(id).map_err(anyhow::Error::msg)?;
+    let mut file = store.load(id).map_err(anyhow::Error::msg)?;
     if file.status == RunStatus::Done {
         anyhow::bail!(
             "run {id} is already finished: {}",
             file.detail.as_deref().unwrap_or("done")
         );
     }
-    if file.pid.is_some_and(|pid| {
-        // A record pointing at this process is not a lock: it is the
-        // run's own record, written by the host that detached it.
-        pid != std::process::id() && prism_core::runs::process_alive(pid)
-    }) {
-        anyhow::bail!("run {id} is already running as pid {}", file.pid.unwrap());
-    }
+    // Identity, not liveness: the record names a process *and* its
+    // kernel start time. A recycled pid that merely looks alive is
+    // refused rather than resumed into, so a later stop cannot signal
+    // the innocent holder.
+    prism_core::runs::can_resume(&file, &prism_core::runs::ProcessIdentity::current())
+        .map_err(anyhow::Error::msg)?;
     let settings = host::load_settings();
     // The recorded workspace wins over the cwd: a run resumed months
     // later must still read the tree it was started against, not
@@ -195,13 +199,32 @@ pub fn resume_run(id: &str) -> anyhow::Result<()> {
             }
         }
     };
+    // Ownership before reporting anything. The record may still name a
+    // process that is dead (an interrupted run), a recycled pid, or —
+    // for a run this very process spawned — no owner at all. Claim it,
+    // and publish the claim through the environment rather than argv,
+    // which any `ps` can read.
+    let claim = prism_core::runs::claim_ownership(&mut file, std::process::id())
+        .map_err(anyhow::Error::msg)?;
+    std::env::set_var(prism_core::runs::OWNER_TOKEN_ENV, claim.token);
+    store.save(&file).map_err(anyhow::Error::msg)?;
     let observer: &'static dyn RunObserver = Box::leak(Box::new(LoggingRunObserver::new(
         store.clone(),
         file.clone(),
     )));
     let run_id: &'static str = Box::leak(id.to_string().into_boxed_str());
-    let done = chat::agent_job::spawn_detached(
-        &settings, &file.task, workspace, observer, run_id, machine,
+    let done = chat::agent_job::spawn_detached_resuming(
+        &settings,
+        &file.task,
+        workspace,
+        observer,
+        run_id,
+        machine,
+        // Continue the step sequence an interrupted execution left,
+        // rather than reporting step 1,2,3… into a record that already
+        // says 7. Without this the run's own record — still in
+        // `Working` — refuses every update this process makes.
+        file.step,
     )
     .map_err(anyhow::Error::msg)?;
     println!("run {id}: {}", file.task);

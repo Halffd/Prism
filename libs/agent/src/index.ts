@@ -556,12 +556,11 @@ export class ReActAgentService implements AgentService {
         onAsk: request.onToolPermissionAsk ?? this.config.onToolPermissionAsk,
       });
       permissionExecutor.setRunStatus(runStatus);
-      const executor =
-        Object.keys(permissions).length > 0 ||
-        this.config.defaultPermission !== undefined ||
-        request.toolPermissions !== undefined
-          ? permissionExecutor
-          : baseExecutor;
+      // Always wrapped. An unconfigured run once fell through to the
+      // bare executor, which quietly turned `defaultPermission ?? 'ask'`
+      // into "no prompt at all"; the gate is only worth having if every
+      // call passes through it.
+      const executor: ToolExecutor = permissionExecutor;
       const steps: AgentStep[] = [];
       const history: string[] = [];
       const maxSteps = request.maxSteps || this.maxSteps;

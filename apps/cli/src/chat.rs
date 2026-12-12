@@ -158,10 +158,7 @@ pub fn effective_model(settings: &Settings) -> String {
 /// via their own StepFn — loop semantics live in the core only.
 pub mod agent_job {
     use super::*;
-    use prism_core::agent::{
-        run_agent, run_with_strategy_observed, AgentResult, CalculatorTool, StepMessage,
-        ToolRegistry,
-    };
+    use prism_core::agent::{run_agent, AgentResult, CalculatorTool, StepMessage, ToolRegistry};
     use prism_core::native_tools::{self};
     use prism_core::runs::RunObserver;
     use prism_core::sandbox::{resolve_policy, ResolvedSandbox, SandboxPolicy};
@@ -306,6 +303,7 @@ pub mod agent_job {
             machine,
             None,
             runs,
+            0,
         )
     }
 
@@ -324,6 +322,25 @@ pub mod agent_job {
         id: &'static str,
         machine: Option<prism_core::machines::Machine>,
     ) -> Result<std::sync::mpsc::Receiver<AgentResult>, String> {
+        spawn_detached_resuming(settings, task, workspace_root, observer, id, machine, 0)
+    }
+
+    /// [`Self::spawn_detached`] continuing an interrupted run.
+    ///
+    /// `resume_from` is the step the previous execution reached: the
+    /// status counter keeps counting from there, and the run's first
+    /// report claims the resume so the run's own record — left in
+    /// `Working` by the killed process — accepts it instead of
+    /// dropping every step this one reports.
+    pub fn spawn_detached_resuming(
+        settings: &Settings,
+        task: &str,
+        workspace_root: std::path::PathBuf,
+        observer: &'static dyn RunObserver,
+        id: &'static str,
+        machine: Option<prism_core::machines::Machine>,
+        resume_from: usize,
+    ) -> Result<std::sync::mpsc::Receiver<AgentResult>, String> {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         spawn_inner(
             settings,
@@ -335,6 +352,7 @@ pub mod agent_job {
             machine,
             Some(done_tx),
             None,
+            resume_from,
         )?;
         Ok(done_rx)
     }
@@ -351,6 +369,7 @@ pub mod agent_job {
         machine: Option<prism_core::machines::Machine>,
         done: Option<Sender<AgentResult>>,
         live_runs: Option<std::sync::Arc<prism_core::runs::RunTracker>>,
+        resume_from: usize,
     ) -> Result<(), String> {
         let (resolved, api_key) = credentials(settings)?;
         // A remote machine is reached through SSH to an endpoint on
@@ -415,7 +434,11 @@ pub mod agent_job {
                     durable: observer,
                     live: runs.as_ref(),
                 };
-                let result = run_with_strategy_observed(
+                // `resume_from` > 0 means this process continues a run
+                // a killed one left behind: the step counter continues
+                // rather than restarting, and the first report claims
+                // the resume so the run's record accepts it.
+                let result = prism_core::agent::run_with_strategy_resuming(
                     &task,
                     &mut step_fn,
                     &registry,
@@ -424,6 +447,7 @@ pub mod agent_job {
                     prism_core::agent::AgentStrategy::React,
                     &id,
                     &observer,
+                    resume_from,
                 );
                 if let Some(tx) = &tx {
                     let row = runs.record(&id);
@@ -578,9 +602,15 @@ pub mod agent_job {
             return;
         }
         let surface = prism_core::mcp::McpSurface::connect(&file, Duration::from_secs(10));
-        for tool in &surface.tools {
-            registry.register(tool.clone());
-        }
+        // Foreign tools: Ask by default. A persisted override in
+        // settings can raise a specific tool to Allow (see
+        // `apply_permissions`), which is the only way one gets Allow.
+        registry.register_mcp_tools(
+            surface
+                .tools
+                .iter()
+                .map(|t| t.clone() as std::sync::Arc<dyn prism_core::agent::Tool>),
+        );
         if !surface.tools.is_empty() {
             let _ = tx.send(Event::Notice(format!(
                 "mcp: {} tool(s) registered from {} server config(s)",

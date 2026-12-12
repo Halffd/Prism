@@ -66,6 +66,9 @@ describe('ReActAgentService tool gate', () => {
     const agent = new ReActAgentService(llm, 4, {
       toolExecutor: executor,
       tools: [{ ...TOOLS[0], enabled: true }],
+      // The repair path is what this test pins, so grant the call: an
+      // unconfigured run now asks (and fails closed without a handler).
+      permissions: { calculator: 'allow' },
     });
 
     const result = await agent.run({ task: 'add', tools: TOOLS });
@@ -104,6 +107,83 @@ describe('ReActAgentService tool gate', () => {
     expect(observation).toContain('calculator');
   });
 
+  // The permission wrapper used to be conditional: with no permission
+  // configuration at all, the loop called the bare executor, so
+  // `defaultPermission ?? 'ask'` never applied and every tool ran
+  // unasked.
+  describe('the permission gate is unconditional', () => {
+    const TOOL_CALL = JSON.stringify({
+      thought: 'run',
+      action: 'calculator',
+      action_input: '1+1',
+    });
+    const FINAL = JSON.stringify({
+      thought: 'done',
+      action: 'Final Answer',
+      action_input: 'gated',
+    });
+
+    it('an unconfigured run does not execute the tool', async () => {
+      const executor = recordingExecutor();
+      const agent = new ReActAgentService(new ScriptedLLM([TOOL_CALL, FINAL]), 4, {
+        toolExecutor: executor,
+        tools: [{ ...TOOLS[0], enabled: true }],
+      });
+
+      const result = await agent.run({ task: 'go', tools: TOOLS });
+
+      expect(result.ok).toBe(true);
+      // Ask with no ask handler: fail closed, tool not run.
+      expect(executor.calls).toEqual([]);
+      const observation = result.ok ? result.value.steps[0].observation : '';
+      expect(observation).toContain('Permission required');
+    });
+
+    it('an explicit allow still executes the tool', async () => {
+      const executor = recordingExecutor('4');
+      const agent = new ReActAgentService(new ScriptedLLM([TOOL_CALL, FINAL]), 4, {
+        toolExecutor: executor,
+        tools: [{ ...TOOLS[0], enabled: true }],
+        permissions: { calculator: 'allow' },
+      });
+
+      const result = await agent.run({ task: 'go', tools: TOOLS });
+
+      expect(result.ok).toBe(true);
+      expect(executor.calls).toEqual([{ tool: 'calculator', input: '1+1' }]);
+    });
+
+    it('an explicit deny refuses without running the tool', async () => {
+      const executor = recordingExecutor('4');
+      const agent = new ReActAgentService(new ScriptedLLM([TOOL_CALL, FINAL]), 4, {
+        toolExecutor: executor,
+        tools: [{ ...TOOLS[0], enabled: true }],
+        permissions: { calculator: 'deny' },
+      });
+
+      const result = await agent.run({ task: 'go', tools: TOOLS });
+
+      expect(result.ok).toBe(true);
+      expect(executor.calls).toEqual([]);
+      const observation = result.ok ? result.value.steps[0].observation : '';
+      expect(observation).toContain('Permission denied');
+    });
+
+    it('a service-level defaultPermission is honoured alone', async () => {
+      const executor = recordingExecutor('4');
+      const agent = new ReActAgentService(new ScriptedLLM([TOOL_CALL, FINAL]), 4, {
+        toolExecutor: executor,
+        tools: [{ ...TOOLS[0], enabled: true }],
+        defaultPermission: 'deny',
+      });
+
+      const result = await agent.run({ task: 'go', tools: TOOLS });
+
+      expect(result.ok).toBe(true);
+      expect(executor.calls).toEqual([]);
+    });
+  });
+
   it('appends the actionable reason to a failed observation', async () => {
     const llm = new ScriptedLLM([
       JSON.stringify({
@@ -121,6 +201,9 @@ describe('ReActAgentService tool gate', () => {
     const agent = new ReActAgentService(llm, 4, {
       toolExecutor: executor,
       tools: [{ ...TOOLS[0], enabled: true }],
+      // The classification path is what this test pins: grant the call
+      // so the tool's own error text reaches the classifier.
+      permissions: { calculator: 'allow' },
     });
 
     const result = await agent.run({ task: 'go', tools: TOOLS });
