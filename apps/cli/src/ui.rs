@@ -24,7 +24,8 @@ pub const HELP_LINES: &[&str] = &[
     "mcp: ~/.config/prism/mcp.json (PRISM_MCP_CONFIG overrides) — \"mcpServers\" registers stdio servers as mcp__server__tool in every agent run · /mcp reports what connects · /mcp panel monitors servers and calls any tool with JSON args",
     "subagents: /agents lists the core registry (explore, security-review, bugbot, ci-investigation, browser-use, shell-ops) plus \"subagents\" entries in mcp.json · /agents spawn <name> <task> runs one in the background with its forced model and clamped tools",
     "keys: Enter send · Esc stop/clear · Ctrl+F search (n/N navigate) · PgUp/PgDn scroll · Ctrl+T thinking · Alt+N new chat · Alt+P/K pick chat · Alt+O open · Alt+M mode · Ctrl+U clear input · Ctrl+W del word · Ctrl+C quit",
-    "workspace: /workspace <dir>|show|off scopes the agent's file tools and the IDE panels to one folder · /tree lists it · /open <rel> reads a file · e edits · Ctrl+S saves (remembered in settings, shared with the desktop)",
+    "workspace: /workspace <dir>|show|off scopes the agent's file tools and the IDE panels to one folder · /tree lists it · /open <rel> reads a file · e edits · Ctrl+S saves (a file changed on disk since it was opened is refused until re-read, or /save force)",
+    "shared session: every shell attaches to one TUI server · Ctrl+G takes the keyboard (the status bar names the shell that holds it) · the server refuses a connection without its token, or from another user",
     "runs + machines: /runs lists every run (this window's plus the detached ones the CLI and the desktop share) · ⏎ on a row stops / attaches / removes it · /detach <task> hands a run to its own process so it outlives this window · /attach <id> reads a run's log · /run-stop <id> · /run-rm <id> · /machine [<id>|local] picks where new runs execute · /machines lists the SSH book",
     "plugins: /snippets.list · /snippets.add <trigger> <body> · /memory.save <type> <scope> <text> · /memory.read [day] · /memory.search <q> · /ponytail.mode <off|lite|full|ultra> · /planning.plan|plans|read|link|spec|done · /usage.show · /skills.list",
 ];
@@ -670,10 +671,18 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             app.session.active_traits().style.style_label()
         )
     };
+    // A shared session says who is typing: more than one shell attached,
+    // and which of them holds the keyboard.
+    let shells = if app.tui_shells > 1 {
+        format!(" · shell {}/{}", app.tui_focus.unwrap_or(0), app.tui_shells)
+    } else {
+        String::new()
+    };
     let line = RtLine::from(vec![
         Span::styled(format!(" {mode}"), Style::new().fg(Color::Magenta)),
         Span::styled(badge, Style::new().fg(Color::Cyan)),
         Span::styled(scope, Style::new().fg(Color::Blue)),
+        Span::styled(shells, Style::new().fg(Color::Magenta)),
         Span::styled(
             truncate(&app.status, area.width.saturating_sub(4) as usize),
             Style::new().fg(Color::Gray),

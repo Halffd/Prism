@@ -68,6 +68,11 @@ pub struct FileView {
     pub dirty: bool,
     /// The line the keyboard is on while editing (Up/Down move it).
     pub cursor_line: usize,
+    /// What the file looked like when it was opened (length, then
+    /// mtime), so a save can tell whether something else wrote to it
+    /// first. `None` = the file did not exist yet, so there is nothing
+    /// to conflict with.
+    pub opened: Option<(u64, std::time::SystemTime)>,
     pub status: String,
 }
 
@@ -75,6 +80,9 @@ impl FileView {
     /// Read `rel` from the workspace into a view. Non-UTF-8 and
     /// oversized files refuse rather than corrupting the buffer.
     pub fn open(ws: &prism_core::workspace::Workspace, rel: &str) -> Result<Self, String> {
+        // Stamp before reading: a write that lands after the read must
+        // look like a conflict, not like the file as it was.
+        let opened = file_stamp(ws, rel);
         let text = ws.read_file(rel)?;
         let lines = if text.is_empty() {
             Vec::new()
@@ -88,6 +96,7 @@ impl FileView {
             editing: false,
             dirty: false,
             cursor_line: 0,
+            opened,
             status: format!("{} lines · read-only", text.lines().count()),
         })
     }
@@ -336,6 +345,12 @@ pub struct App {
     pub runs: std::sync::Arc<prism_core::runs::RunTracker>,
     /// Run ids handed out in order, so a run list is ordered.
     pub run_seq: usize,
+    /// How many shells are attached to this session (0 = a local run).
+    pub tui_shells: usize,
+    /// Which attached shell holds the keyboard, by its server id.
+    /// `None` = nobody yet; a shell that is not the focused one is a
+    /// viewer until it asks for the keyboard with Ctrl+G.
+    pub tui_focus: Option<usize>,
 }
 
 impl App {
@@ -401,6 +416,8 @@ impl App {
             machine_id: String::new(),
             runs: std::sync::Arc::new(prism_core::runs::RunTracker::new()),
             run_seq: 0,
+            tui_shells: 0,
+            tui_focus: None,
         };
         // The workspace is remembered in settings, so a restart keeps
         // the same scope the previous session had. A stored root that
@@ -1911,6 +1928,7 @@ impl App {
                 self.mode = Mode::File;
             }
             "save" => {
+                let force = arg.trim().eq_ignore_ascii_case("force") || arg.trim() == "!";
                 let Some(ws) = self.workspace.clone() else {
                     self.push_message("system", "save: no workspace open");
                     return;
@@ -1919,12 +1937,37 @@ impl App {
                     self.push_message("system", "save: no open file");
                     return;
                 };
+                // Someone else may have written this file while it sat in
+                // the buffer: overwriting that silently is how work is
+                // lost, so the save is refused until it is re-read or
+                // the conflict is acknowledged with /save force.
+                if !force {
+                    if let (Some(opened), Some(now)) = (view.opened, file_stamp(&ws, &view.rel)) {
+                        if opened != now {
+                            let note = format!(
+                                "{} changed on disk since it was opened — re-open it, or /save force to overwrite",
+                                view.rel
+                            );
+                            if let Some(view) = self.file_view.as_mut() {
+                                view.status = note.clone();
+                            }
+                            self.status = format!("workspace: {note}");
+                            self.push_message("system", &format!("save refused: {note}"));
+                            return;
+                        }
+                    }
+                }
                 match ws.write_file(&view.rel, &view.text()) {
                     Ok(()) => {
                         if let Some(view) = self.file_view.as_mut() {
                             view.dirty = false;
-                            view.status =
-                                format!("saved {} ({} lines)", view.rel, view.lines.len());
+                            view.opened = file_stamp(&ws, &view.rel);
+                            view.status = format!(
+                                "saved {} ({} lines){}",
+                                view.rel,
+                                view.lines.len(),
+                                if force { " · forced" } else { "" }
+                            );
                         }
                         self.status = format!("workspace: saved {}", view.rel);
                     }
@@ -3256,6 +3299,17 @@ impl App {
             None
         }
     }
+}
+
+/// What the file was when it was read: length and modification time.
+/// `None` when the file is not there to stamp (a fresh buffer).
+fn file_stamp(
+    ws: &prism_core::workspace::Workspace,
+    rel: &str,
+) -> Option<(u64, std::time::SystemTime)> {
+    let path = prism_core::native_tools::safe_join(&ws.root, rel).ok()?;
+    let meta = std::fs::metadata(&path).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
 }
 
 impl App {

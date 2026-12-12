@@ -173,6 +173,16 @@ pub fn resume_run(id: &str) -> anyhow::Result<()> {
     } else {
         std::path::PathBuf::from(file.workspace.trim())
     };
+    // The child *executes inside* that tree, not merely beside it: the
+    // tools are scoped to the root on the core side, and this makes the
+    // process's own working directory agree, so a relative path and a
+    // shell tool cannot reach outside the run's recorded scope.
+    if !file.workspace.trim().is_empty() && std::env::set_current_dir(&workspace).is_err() {
+        anyhow::bail!(
+            "run {id}: the recorded workspace {} is gone — the run cannot continue where it started",
+            workspace.display()
+        );
+    }
     let book = machines::load_machine_book();
     let machine = if file.machine.is_empty() {
         None

@@ -1280,6 +1280,9 @@ fn help_lists_the_new_parity_commands() {
     ] {
         assert!(text.contains(needle), "missing {needle}");
     }
+    for needle in ["/save force", "Ctrl+G"] {
+        assert!(text.contains(needle), "missing {needle}");
+    }
 }
 
 #[test]
@@ -1467,9 +1470,53 @@ fn machine_selection_names_a_book_entry_and_falls_back_to_here() {
 }
 
 #[test]
+fn a_file_changed_on_disk_is_not_overwritten_silently() {
+    let (_g, dir, mut app, tx) = fresh_app("edit-conflict");
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    let file = root.join("notes.md");
+    std::fs::write(&file, "first\n").unwrap();
+    open_workspace(&mut app, &tx, &root);
+    type_line(&mut app, &tx, "/open notes.md");
+    type_line(&mut app, &tx, "/edit");
+    app.handle_key(key('X'), &tx);
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+
+    // Something else writes the file while the buffer holds an edit.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(&file, "someone else was here\n").unwrap();
+
+    type_line(&mut app, &tx, "/save");
+    let on_disk = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(
+        on_disk, "someone else was here\n",
+        "the other write survives"
+    );
+    assert!(
+        app.status.contains("changed on disk"),
+        "the refusal says why: {}",
+        app.status
+    );
+    assert!(
+        app.file_view.as_ref().unwrap().dirty,
+        "the edit is still in the buffer"
+    );
+
+    // An acknowledged force writes the buffer over it, and records that.
+    type_line(&mut app, &tx, "/save force");
+    let forced = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(forced, "firstX\n");
+    assert!(!app.file_view.as_ref().unwrap().dirty);
+    assert!(app.status.contains("saved"), "{}", app.status);
+}
+
+#[test]
 fn help_lists_the_workspace_and_run_commands() {
     let text = prism_cli::ui::HELP_LINES.join("\n");
     for needle in ["/workspace", "/tree", "/runs", "/detach", "/machine", "/attach"] {
+        assert!(text.contains(needle), "missing {needle}");
+    }
+    for needle in ["/save force", "Ctrl+G"] {
         assert!(text.contains(needle), "missing {needle}");
     }
 }

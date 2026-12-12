@@ -14,6 +14,12 @@
 //!   `<config>/tui.json`;
 //! - `prism tui --stop` stops it.
 //!
+//! The socket and record are 0600 and every connection must open with
+//! the record's token, so another user — or a same-user process that
+//! merely knows the path — cannot type into the session. The first
+//! shell to attach holds the keyboard; Ctrl+G moves it to another
+//! shell, and the status bar names the holder.
+//!
 //! The server owns the `App`, so there is exactly one owner of state
 //! no matter how many shells are attached. A client is a dumb
 //! terminal: it forwards input, prints frames the server renders, and
@@ -22,7 +28,9 @@
 //!
 //! The wire format is newline-delimited JSON in both directions (see
 //! [`Frame`] and [`ClientMsg`]). Frames are only sent when the
-//! rendered screen changed, so an idle server costs nothing.
+//! rendered screen changed, and only to a shell that completed the
+//! token handshake, so an idle server costs nothing and an
+//! unauthenticated connection sees nothing.
 
 use crate::events::{Event, TICK_MILLIS};
 use crate::state::App;
@@ -60,20 +68,72 @@ pub struct TuiInfo {
     pub pid: u32,
     pub socket: PathBuf,
     pub started_at: u64,
+    /// The kernel's start time for the process, which a recycled pid
+    /// cannot reproduce: identity, not just liveness.
+    pub start_token: String,
+    /// A secret the server hands only to clients it accepts. The socket
+    /// and this record are mode 0600, so a different user cannot read
+    /// it; the same user still must know it to speak to the server.
+    pub token: String,
 }
 
-/// Whether the process with this pid exists.
+/// Whether the process with this pid exists, and is not a zombie: a
+/// reaped-but-unwaited process still has /proc/<pid>.
 fn alive(pid: u32) -> bool {
-    prism_core::runs::process_alive(pid)
+    if !prism_core::runs::process_alive(pid) {
+        return false;
+    }
+    process_state(pid).as_deref() != Some("Z")
 }
 
-/// The server this host can talk to, or `None`. A record whose process
-/// is gone (or whose socket was cleaned up) is not a server: the pid is
-/// the only claim about who is alive, the same rule the run store uses.
+/// The kernel's start time for `pid` (field 22 of /proc/<pid>/stat), or
+/// `None` when the process is not there to ask.
+fn process_start(pid: u32) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The name is parenthesised and may contain spaces, so everything
+    // after the last ')' is the fixed-position tail.
+    let after = stat.rsplit(')').next()?;
+    let fields: Vec<&str> = after.split_whitespace().collect();
+    // state(1) ppid(2) … starttime is the 20th field of the tail.
+    fields.get(19).map(|s| s.to_string())
+}
+
+/// The process's state letter ("R", "S", "Z", …).
+fn process_state(pid: u32) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after = stat.rsplit(')').next()?;
+    after.split_whitespace().next().map(|s| s.to_string())
+}
+
+/// A secret for one server start: the randomized hasher's seed mixes
+/// with the time and the pid, so two starts do not share a token.
+fn fresh_token() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(prism_core::runs::now_millis());
+    hasher.write_u32(std::process::id());
+    hasher.write(b"prism tui server");
+    format!("{:016x}", hasher.finish())
+}
+
+/// The server this host can talk to, or `None`.
+///
+/// The pid alone is not enough: it can be recycled, and a zombie has a
+/// /proc entry. So the record's start time is compared with the live
+/// process's, and a mismatch (or a missing socket) makes this None —
+/// after which a new server may start and rebind.
 pub fn running_tui() -> Option<TuiInfo> {
     let info: TuiInfo = serde_json::from_str(&std::fs::read_to_string(info_path()?).ok()?).ok()?;
     if !alive(info.pid) || !info.socket.exists() {
         return None;
+    }
+    // A recycled pid is not the same process. Linux exposes the kernel's
+    // start time; a platform without /proc cannot answer, so there the
+    // liveness check above is the only claim available.
+    if let Some(start) = process_start(info.pid) {
+        if start != info.start_token {
+            return None;
+        }
     }
     Some(info)
 }
@@ -87,6 +147,12 @@ pub fn stop_server() -> anyhow::Result<()> {
     let request = UnixStream::connect(&info.socket)
         .map_err(|e| anyhow::anyhow!("connect {}: {e}", info.socket.display()))?;
     let mut request = request;
+    // The handshake is not optional now: a connection that opens with
+    // anything but the token is closed by the server, quit included.
+    let hello = serde_json::to_string(&ClientMsg::Hello {
+        token: info.token.clone(),
+    })?;
+    let _ = request.write_all(format!("{hello}\n").as_bytes());
     let quit = serde_json::to_string(&ClientMsg::Quit)?;
     let _ = request.write_all(format!("{quit}\n").as_bytes());
     let _ = request.flush();
@@ -149,16 +215,28 @@ pub fn serve() -> anyhow::Result<()> {
     listener
         .set_nonblocking(true)
         .map_err(|e| anyhow::anyhow!("socket options: {e}"))?;
+    let pid = std::process::id();
     let info = TuiInfo {
-        pid: std::process::id(),
+        pid,
         socket: socket.clone(),
         started_at: prism_core::runs::now_millis(),
+        start_token: process_start(pid).unwrap_or_default(),
+        token: fresh_token(),
     };
     write_info(&info)?;
+    // The socket and the record are the only doors in. 0600 keeps them
+    // the server owner's alone; the token keeps a same-user process
+    // that merely knows the path out.
+    restrict(&socket);
+    if let Some(path) = info_path() {
+        restrict(&path);
+    }
 
     let mut app = App::new(prism_core::host::load_settings());
     let (tx, rx) = std::sync::mpsc::channel::<Event>();
     let mut clients: Vec<Client> = Vec::new();
+    let mut next_id: usize = 1;
+    let mut focus: Option<usize> = None;
     let mut size: (u16, u16) = (100, 30);
     let mut last_frame = String::new();
     let mut tick: u64 = 0;
@@ -182,45 +260,89 @@ pub fn serve() -> anyhow::Result<()> {
             app.handle(ev, &tx);
         }
 
-        // New shells attach; each one sends its size first.
+        // New shells attach; each one must open with the server's token.
         while let Ok((stream, _)) = listener.accept() {
             let _ = stream.set_nonblocking(true);
-            clients.push(Client::new(stream));
+            // A unix socket is gated by its own file mode: 0600 means
+            // only this user can even connect. A shell that did connect
+            // must still answer the token handshake below.
+            clients.push(Client::new(stream, next_id));
+            next_id += 1;
         }
-        // Input from every shell, as events.
+        // Input from every shell, as events — but only the shell that
+        // holds the keyboard drives the App. Ctrl+G takes it, and any
+        // shell may quit.
         let mut quit = false;
         clients.retain_mut(|client| {
-            if let Some(msg) = client.poll() {
-                match msg {
-                    ClientMsg::Resize { w, h } => {
-                        size = (w.max(20).min(400), h.max(6).min(200));
-                        return true;
-                    }
-                    ClientMsg::Input(ct) => {
-                        for ev in ct_to_events(&ct) {
-                            match ev {
-                                CtEvent::Key(key) => {
-                                    let _ = tx.send(Event::Key(key));
-                                }
-                                CtEvent::Mouse(m) => {
-                                    let _ = tx.send(Event::Mouse(m));
-                                }
-                                CtEvent::Resize(w, h) => {
-                                    size = (w.max(20).min(400), h.max(6).min(200));
-                                }
-                                _ => {}
-                            }
-                        }
-                        return true;
-                    }
-                    ClientMsg::Quit => {
-                        quit = true;
+            let Some(msg) = client.poll() else {
+                return !client.is_closed();
+            };
+            match msg {
+                ClientMsg::Hello { token } => {
+                    // A handshake after the fact is not a connection.
+                    if token != info.token {
+                        client.close();
                         return false;
                     }
+                    true
+                }
+                ClientMsg::Grab => {
+                    focus = Some(client.id);
+                    true
+                }
+                ClientMsg::Quit => {
+                    quit = true;
+                    false
+                }
+                ClientMsg::Resize { w, h } => {
+                    // Only the shell that holds the keyboard resizes the
+                    // screen everyone sees.
+                    if focus == Some(client.id) {
+                        size = clamp_size(w, h);
+                    }
+                    true
+                }
+                ClientMsg::Input(ct) => {
+                    if focus.is_some() && focus != Some(client.id) {
+                        // Another shell is typing: this one is a viewer
+                        // until it asks for the keyboard.
+                        return true;
+                    }
+                    for ev in ct_to_events(&ct) {
+                        match ev {
+                            CtEvent::Key(key) => {
+                                // Ctrl+G is the server's own chord: it
+                                // never reaches the App.
+                                if is_grab(&key) {
+                                    focus = Some(client.id);
+                                    continue;
+                                }
+                                let _ = tx.send(Event::Key(key));
+                            }
+                            CtEvent::Mouse(m) => {
+                                let _ = tx.send(Event::Mouse(m));
+                            }
+                            CtEvent::Resize(w, h) if focus == Some(client.id) => {
+                                size = clamp_size(w, h);
+                            }
+                            _ => {}
+                        }
+                    }
+                    true
                 }
             }
-            !client.is_closed()
         });
+        // The first shell to complete its handshake holds the keyboard.
+        // If the shell that had it is gone, the next one takes over
+        // rather than leaving every remaining shell mute.
+        let still_here = focus
+            .map(|id| clients.iter().any(|c| c.id == id && c.greeted))
+            .unwrap_or(false);
+        if !still_here {
+            focus = clients.iter().find(|c| c.greeted).map(|c| c.id);
+        }
+        app.tui_shells = clients.iter().filter(|c| c.greeted).count();
+        app.tui_focus = focus;
         if quit || app.quit {
             break;
         }
@@ -233,10 +355,15 @@ pub fn serve() -> anyhow::Result<()> {
                 lines,
             };
             let encoded = frame.encode();
-            if encoded != last_frame {
-                last_frame = encoded.clone();
-                for client in &mut clients {
+            let changed = encoded != last_frame;
+            last_frame = encoded.clone();
+            for client in &mut clients {
+                // A new shell is always sent the current screen; the
+                // rest only hear about changes. Nothing goes to a
+                // connection that has not proved it read the token.
+                if client.greeted && (client.owed_frame || changed) {
                     client.send_frame(&encoded);
+                    client.owed_frame = false;
                 }
             }
         }
@@ -268,7 +395,9 @@ pub fn attach() -> anyhow::Result<()> {
     let info = ensure_server()?;
     let stream = UnixStream::connect(&info.socket)
         .map_err(|e| anyhow::anyhow!("connect {}: {e}", info.socket.display()))?;
-    let mut client = AttachClient::new(stream)?;
+    // The server reads nothing until this shell proves it read the same
+    // record: the hello must be the first line on the wire.
+    let mut client = AttachClient::new(stream, &info.token)?;
     client.run()
 }
 
@@ -295,12 +424,27 @@ impl Frame {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
 pub enum ClientMsg {
+    /// The first message of every connection: the server's token, read
+    /// from the record it wrote. A connection that opens with anything
+    /// else is closed.
+    Hello { token: String },
     /// A terminal event (key or mouse), already parsed by crossterm.
     Input(EventWire),
-    /// The client's terminal size.
+    /// The client's terminal size. Only the shell that holds the
+    /// keyboard may resize: a background shell's small window must not
+    /// shrink everyone else's screen.
     Resize { w: u16, h: u16 },
+    /// Ask for the keyboard. Every shell may take it; the others' keys
+    /// are ignored until they ask in turn.
+    Grab,
     /// Stop the server (and therefore every shell).
     Quit,
+}
+
+/// Whether this key is the "give me the keyboard" chord (Ctrl+G).
+fn is_grab(key: &KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char('g') | KeyCode::Char('G'))
 }
 
 /// A terminal event over the wire: crossterm's own types are not
@@ -471,6 +615,26 @@ fn decode_event(wire: &EventWire) -> Option<CtEvent> {
     }
 }
 
+/// Clamp a terminal size to something the renderer and the panes can
+/// both live with: a 0x0 or 1x1 window would make every pane unusable.
+fn clamp_size(w: u16, h: u16) -> (u16, u16) {
+    (w.clamp(20, 400), h.clamp(6, 200))
+}
+
+/// Make a file the server owner's alone: 0600 keeps a different local
+/// user out even if they can reach the path.
+fn restrict(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
 /// A key event the app has no binding for: a resize or a mouse event
 /// that carries no key at all.
 fn null_key() -> KeyEvent {
@@ -500,56 +664,88 @@ fn ct_to_events(wire: &EventWire) -> Vec<CtEvent> {
 /// being sent. Non-blocking throughout, because the server loop must
 /// never wait on one shell.
 struct Client {
+    id: usize,
     stream: UnixStream,
     inbox: Vec<u8>,
     outbox: Vec<u8>,
     closed: bool,
+    /// Whether the connection proved itself with the server's token.
+    greeted: bool,
+    /// A shell that just attached has not been shown anything yet: the
+    /// "only send when it changed" rule would leave it blank until the
+    /// next keystroke, so it is owed the current frame at once.
+    owed_frame: bool,
 }
 
 impl Client {
-    fn new(stream: UnixStream) -> Self {
+    fn new(stream: UnixStream, id: usize) -> Self {
         Client {
+            id,
             stream,
             inbox: Vec::new(),
             outbox: Vec::new(),
             closed: false,
+            greeted: false,
+            owed_frame: true,
         }
+    }
+
+    /// Drop a connection that never proved itself.
+    fn close(&mut self) {
+        self.closed = true;
     }
 
     /// The next complete message this shell sent, if any.
     fn poll(&mut self) -> Option<ClientMsg> {
-        let mut buf = [0u8; 8192];
-        loop {
-            match self.stream.read(&mut buf) {
-                Ok(0) => {
-                    self.closed = true;
-                    return None;
-                }
-                Ok(n) => {
-                    self.inbox.extend_from_slice(&buf[..n]);
-                    if self.inbox.len() >= 64 * 1024 {
-                        // A shell that floods without newlines is not a
-                        // shell; drop the connection rather than buffer.
+        // One read can carry more than one message (the stop command
+        // sends hello and quit together), and a closed peer reads as
+        // EOF. Drain what is already buffered before reading again, or
+        // EOF would throw away the quit sitting behind the hello.
+        if !self.inbox.contains(&b'\n') {
+            let mut buf = [0u8; 8192];
+            loop {
+                match self.stream.read(&mut buf) {
+                    Ok(0) => {
                         self.closed = true;
-                        return None;
+                        break;
                     }
-                    if self.inbox.contains(&b'\n') {
+                    Ok(n) => {
+                        self.inbox.extend_from_slice(&buf[..n]);
+                        if self.inbox.len() >= 64 * 1024 {
+                            // A shell that floods without newlines is not a
+                            // shell; drop the connection rather than buffer.
+                            self.closed = true;
+                            return None;
+                        }
+                        if self.inbox.contains(&b'\n') {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        self.closed = true;
                         break;
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(_) => {
+            }
+        }
+        let end = self.inbox.iter().position(|b| *b == b'\n')?;
+        let line: Vec<u8> = self.inbox.drain(..=end).collect();
+        let text = String::from_utf8_lossy(&line);
+        let msg = serde_json::from_str::<ClientMsg>(text.trim()).ok()?;
+        // The first message of a connection is its hello; until it
+        // arrives, nothing else this shell sends is read.
+        if !self.greeted {
+            match &msg {
+                ClientMsg::Hello { .. } => self.greeted = true,
+                // Not a hello: this connection is not a shell.
+                _ => {
                     self.closed = true;
                     return None;
                 }
             }
         }
-        let Some(end) = self.inbox.iter().position(|b| *b == b'\n') else {
-            return None;
-        };
-        let line: Vec<u8> = self.inbox.drain(..=end).collect();
-        let text = String::from_utf8_lossy(&line);
-        serde_json::from_str(text.trim()).ok()
+        Some(msg)
     }
 
     fn send_frame(&mut self, encoded: &str) {
@@ -612,6 +808,26 @@ fn write_info(info: &TuiInfo) -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!("create {}: {e}", parent.display()))?;
     }
     let json = serde_json::to_string_pretty(info)?;
+    // The token is the door key: create the record 0600 from the first
+    // byte, so it is never briefly readable by another user.
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| anyhow::anyhow!("write {}: {e}", path.display()))?;
+        // An older record may predate the 0600 rule; tighten it before
+        // the new token goes in, not after.
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        file.write_all(json.as_bytes())
+            .map_err(|e| anyhow::anyhow!("write {}: {e}", path.display()))?;
+    }
+    #[cfg(not(unix))]
     std::fs::write(&path, json).map_err(|e| anyhow::anyhow!("write {}: {e}", path.display()))?;
     Ok(())
 }
@@ -626,9 +842,27 @@ struct AttachClient {
 }
 
 impl AttachClient {
-    fn new(stream: UnixStream) -> anyhow::Result<Self> {
+    fn new(stream: UnixStream, token: &str) -> anyhow::Result<Self> {
         let guard = TerminalGuard::new()?;
-        Ok(AttachClient { stream, _guard: guard })
+        let mut client = AttachClient {
+            stream,
+            _guard: guard,
+        };
+        client.send(&ClientMsg::Hello {
+            token: token.to_string(),
+        })?;
+        Ok(client)
+    }
+
+    /// One newline-terminated message to the server.
+    fn send(&mut self, msg: &ClientMsg) -> anyhow::Result<()> {
+        let encoded = serde_json::to_string(msg)?;
+        self.stream
+            .write_all(format!("{encoded}\n").as_bytes())
+            .map_err(|e| anyhow::anyhow!("socket: {e}"))?;
+        self.stream
+            .flush()
+            .map_err(|e| anyhow::anyhow!("socket: {e}"))
     }
 
     fn run(&mut self) -> anyhow::Result<()> {
@@ -687,6 +921,15 @@ impl AttachClient {
                     let _ = self.stream.write_all(format!("{msg}\n").as_bytes());
                     continue;
                 }
+                // Ctrl+G is this shell asking for the keyboard: it is a
+                // message to the server, not a key to the App.
+                if let CtEvent::Key(key) = &ev {
+                    if is_grab(key) {
+                        let grab = serde_json::to_string(&ClientMsg::Grab)?;
+                        let _ = self.stream.write_all(format!("{grab}\n").as_bytes());
+                        continue;
+                    }
+                }
                 let Some(wire) = encode_event(&ev) else {
                     continue;
                 };
@@ -706,9 +949,7 @@ impl AttachClient {
                     Ok(line) => match serde_json::from_str::<Frame>(line.trim()) {
                         // The server says goodbye with a frame that has
                         // no screen in it; anything else is one.
-                        Ok(frame) if frame.w == 0 || frame.h == 0 => {
-                            return self.server_gone()
-                        }
+                        Ok(frame) if frame.w == 0 || frame.h == 0 => return self.server_gone(),
                         Ok(frame) => self.paint(&frame),
                         Err(_) => {}
                     },
@@ -869,6 +1110,77 @@ mod tests {
     }
 
     #[test]
+    fn the_handshake_and_the_focus_grab_survive_the_wire() {
+        for text in [
+            serde_json::to_string(&ClientMsg::Hello {
+                token: "0123456789abcdef".into(),
+            })
+            .unwrap(),
+            "{\"t\":\"hello\",\"token\":\"0123456789abcdef\"}".to_string(),
+        ] {
+            let msg: ClientMsg = serde_json::from_str(&text).expect(text.as_str());
+            let ClientMsg::Hello { token } = msg else {
+                panic!("not a hello: {text}");
+            };
+            assert_eq!(token, "0123456789abcdef");
+        }
+        let msg: ClientMsg = serde_json::from_str("{\"t\":\"grab\"}").expect("grab");
+        assert!(matches!(msg, ClientMsg::Grab));
+        // Ctrl+G is the ask, whether or not shift was held.
+        assert!(is_grab(&key(KeyCode::Char('g'), KeyModifiers::CONTROL)));
+        assert!(is_grab(&key(KeyCode::Char('G'), KeyModifiers::CONTROL)));
+        assert!(!is_grab(&key(KeyCode::Char('g'), KeyModifiers::NONE)));
+        // ...and it is the server's own chord: it never reaches the app.
+        let events = ct_to_events(
+            &encode_event(&CtEvent::Key(key(
+                KeyCode::Char('g'),
+                KeyModifiers::CONTROL,
+            )))
+            .unwrap(),
+        );
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0], CtEvent::Key(_)));
+    }
+
+    #[test]
+    fn a_new_shell_is_owed_the_current_frame() {
+        // The "only send what changed" rule must not leave a shell that
+        // attaches after the last redraw staring at a blank screen.
+        let client = Client::new(UnixStream::pair().unwrap().0, 1);
+        assert!(client.owed_frame, "a new client starts owing a frame");
+        assert!(!client.is_closed());
+        // A connection that opens with anything but a hello is dropped,
+        // and it gets no frames while it lives.
+        let (mut stranger, server_side) = UnixStream::pair().unwrap();
+        let _ = stranger.write_all(b"{\"t\":\"quit\"}\n");
+        let _ = stranger.flush();
+        drop(stranger);
+        let mut bad = Client::new(server_side, 2);
+        assert!(
+            bad.poll().is_none(),
+            "a non-hello first message is not read"
+        );
+        assert!(bad.is_closed(), "and the connection is dropped, not parked");
+    }
+
+    #[test]
+    fn a_message_behind_another_survives_the_peers_eof() {
+        // The stop command writes hello and quit in one go and closes.
+        // The quit must still be read: EOF is not permission to discard
+        // messages already in the inbox.
+        let (mut writer, server_side) = UnixStream::pair().unwrap();
+        let hello = serde_json::to_string(&ClientMsg::Hello { token: "t".into() }).unwrap();
+        let quit = serde_json::to_string(&ClientMsg::Quit).unwrap();
+        writer
+            .write_all(format!("{hello}\n{quit}\n").as_bytes())
+            .unwrap();
+        drop(writer);
+        let mut client = Client::new(server_side, 1);
+        assert!(matches!(client.poll(), Some(ClientMsg::Hello { .. })));
+        assert!(matches!(client.poll(), Some(ClientMsg::Quit)));
+    }
+
+    #[test]
     fn a_client_message_decodes_exactly_as_the_client_encoded_it() {
         // The tag is the lowercase name, and the hand-written quit the
         // stop command sends must parse the same way serde's own output
@@ -883,9 +1195,11 @@ mod tests {
         let msg: ClientMsg =
             serde_json::from_str("{\"t\":\"resize\",\"w\":120,\"h\":40}").expect("resize");
         assert!(matches!(msg, ClientMsg::Resize { w: 120, h: 40 }));
-        let wire = encode_event(&CtEvent::Key(key(KeyCode::Char('a'), KeyModifiers::NONE))).unwrap();
-        let msg: ClientMsg = serde_json::from_str(&serde_json::to_string(&ClientMsg::Input(wire)).unwrap())
-            .expect("a key frame");
+        let wire =
+            encode_event(&CtEvent::Key(key(KeyCode::Char('a'), KeyModifiers::NONE))).unwrap();
+        let msg: ClientMsg =
+            serde_json::from_str(&serde_json::to_string(&ClientMsg::Input(wire)).unwrap())
+                .expect("a key frame");
         assert!(matches!(msg, ClientMsg::Input(_)));
     }
 
@@ -897,6 +1211,8 @@ mod tests {
             pid: u32::MAX,
             socket: PathBuf::from("/nonexistent/prism-tui.sock"),
             started_at: 0,
+            start_token: "0".into(),
+            token: "deadbeefdeadbeef".into(),
         };
         assert!(!alive(info.pid));
         assert!(!info.socket.exists());
