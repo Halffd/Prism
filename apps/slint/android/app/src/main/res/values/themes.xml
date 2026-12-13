@@ -1,8 +1,22 @@
 <resources>
-    <style name="Theme.Prism" parent="Theme.Material3.DayNight.NoActionBar">
+    <!--
+      Framework-parent themes only. This app used to inherit from
+      Theme.Material3.DayNight.NoActionBar, but the material library was
+      never a dependency, so the parent style did not exist and AAPT
+      failed to link references. The window's content is drawn by the Rust
+      cdylib through Slint, so the only things this theme has to get right
+      are the ones the framework reads before that: no title, full-bleed,
+      transparent system bars.
+    -->
+    <style name="Theme.Prism" parent="@android:style/Theme.Material.NoActionBar.Fullscreen">
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowBackground">@color/prism_primary</item>
     </style>
+
+    <!-- The launcher window: the material parent is already fullscreen,
+         so this exists to be named in the manifest's activity theme and
+         to be the one place a change to window behaviour is made. -->
     <style name="Theme.Prism.Fullscreen" parent="Theme.Prism">
         <item name="android:windowFullscreen">true</item>
     </style>

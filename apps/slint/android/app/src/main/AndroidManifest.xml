@@ -1,18 +1,41 @@
-<?xml version=1.0 encoding=utf-8?>
-<manifest xmlns:android=http://schemas.android.com/apk/res/android>
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- The sidecar is a loopback daemon on this device; nothing here talks
+         to the network without it. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
     <application
-        android:allowBackup=true
-        android:label=@string/app_name
-        android:icon=@mipmap/ic_launcher
-        android:roundIcon=@mipmap/ic_launcher_round
-        android:theme=@style/Theme.Prism>
+        android:allowBackup="true"
+        android:label="@string/app_name"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:theme="@style/Theme.Prism">
+
+        <!--
+          The whole app is the Rust cdylib. `NativeActivity` is the
+          framework's host for one: it loads the `.so` named in the
+          meta-data below, then calls the `ANativeActivity_onCreate` symbol
+          that the android-activity backend exports, which reaches
+          `android_main` in apps/slint/src/lib.rs.
+
+          There is deliberately no Kotlin activity class of our own. A
+          custom `AppCompatActivity` would host a second, empty window the
+          NativeActivity window would be layered over, and would have to
+          reach into JNI to do the thing this already does.
+        -->
         <activity
-            android:name=com.prism.slint.MainActivity
-            android:exported=true
-            android:theme=@style/Theme.Prism.Fullscreen>
+            android:name="android.app.NativeActivity"
+            android:exported="true"
+            android:theme="@style/Theme.Prism.Fullscreen"
+            android:configChanges="orientation|keyboardHidden|screenSize|screenLayout"
+            android:launchMode="singleTask">
+            <meta-data
+                android:name="android.app.lib_name"
+                android:value="prism_slint" />
             <intent-filter>
-                <action android:name=android.intent.action.MAIN />
-                <category android:name=android.intent.category.LAUNCHER />
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
     </application>

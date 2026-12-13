@@ -9,16 +9,36 @@ android {
 
     defaultConfig {
         applicationId = "com.prism.slint"
-        minSdk = 21
+        // 24 is the first level with a usable NativeActivity plus the
+        // APIs the credential/token path relies on. Below this the daemon
+        // story does not apply.
+        minSdk = 24
         targetSdk = 34
         versionCode = 1
         versionName = "1.0"
+        ndk {
+            // The .so comes from cargo for the host arch; a device without
+            // an entry here installs and immediately fails to load.
+            abiFilters.addAll(listOf("arm64-v8a", "armeabi-v7a", "x86_64"))
+        }
+    }
+
+    sourceSets {
+        getByName("main") {
+            // Where `cargo build --target <triple>` output is copied by
+            // `scripts/android-build.sh`. Keeping it out of `assets/` is
+            // the point: the loader dlopens it by ABI path.
+            jniLibs.srcDir("src/main/jniLibs")
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
-            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
         }
     }
 
@@ -30,14 +50,14 @@ android {
         jvmTarget = "1.8"
     }
 
-    defaultConfig {
-        ndk {
-            abiFilters.addAll(listOf("arm64-v8a", "armeabi-v7a", "x86_64"))
-        }
+    // Slint's Android backend loads the Rust cdylib through the NativeActivity
+    // glue; the standard kotlin activity does not run it. `externalNativeBuild`
+    // is absent because the link step belongs to cargo.
+    packaging {
+        jniLibs.useLegacyPackaging = true
     }
 }
 
 dependencies {
     implementation("org.jetbrains.kotlin:kotlin-stdlib:2.0.0")
-    implementation("com.github.slint-ui:slint-android:1.18.1")
 }

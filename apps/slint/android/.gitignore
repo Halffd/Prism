@@ -1,0 +1,11 @@
+# Build outputs and the gradle daemon's state.
+.gradle/
+build/
+local.properties
+
+# The `.so` files in jniLibs/ are build artifacts of `cargo build`: they
+# come from `scripts/android-build.sh` copying out of `target/`, not from
+# an edit someone made. Ignoring them keeps the tree clean and means the
+# APK is reproducible from the Rust source rather than from a binary blob
+# that drifts from it.
+src/main/jniLibs/
