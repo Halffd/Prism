@@ -17,6 +17,19 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+
+# Both of these must be exported BEFORE the first cargo invocation, not
+# beside the gradle step at the bottom: the slint android backend's build
+# script runs `javac` to build the JNI glue, and AGP looks for the SDK
+# through this. Exporting late means cargo already ran with a broken one.
+#
+# The JDK default matters. `/usr/lib/jvm/default-runtime` is a broken
+# symlink on this box — its `javac` dies on `libjli.so` — so an unset
+# JAVA_HOME reaches a compiler that cannot report its version, and the
+# backend fails with a message about javac rather than about the JDK.
+export JAVA_HOME="${JAVA_HOME:-/usr/lib/jvm/java-17-openjdk}"
+export ANDROID_HOME="${ANDROID_HOME:-$HOME/Android/Sdk}"
+
 NDK_HOME="${ANDROID_NDK_ROOT:-$HOME/Android/Sdk/ndk/29.0.13113456}"
 NDK_BIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
 SHIMS="${ANDROID_CC_SHIMS:-$HOME/android-shims}"
@@ -36,12 +49,43 @@ declare -A TARGETS=(
 
 FEATURES="${FEATURES:-agent}"
 
+# Everything below here has cost a full build cycle at least once, so it is
+# checked up front: a fresh shell fails in seconds with the fix, rather than
+# after four targets have compiled.
+GRADLE="${GRADLE_BIN:-/tmp/gradle-extract/gradle-8.14/bin/gradle}"
+for tool in "$JAVA_HOME/bin/javac" "$NDK_BIN/aarch64-linux-android21-clang" "$SHIMS/aarch64-linux-android-clang" "$GRADLE"; do
+  if [[ ! -e "$tool" ]]; then
+    echo "required tool missing: $tool" >&2
+    echo "  ANDROID_NDK_ROOT, JAVA_HOME, ANDROID_CC_SHIMS and GRADLE_BIN select these" >&2
+    exit 1
+  fi
+done
+if [[ ! -d "$ANDROID_HOME" ]]; then
+  echo "Android SDK not found at $ANDROID_HOME" >&2
+  echo "  set ANDROID_HOME" >&2
+  exit 1
+fi
+# A JDK present is not the same as a working one: on this box the default
+# `javac` exists but cannot load, which is what the backend actually asks
+# about. Ask it directly.
+if ! "$JAVA_HOME/bin/javac" -version >/dev/null 2>&1; then
+  echo "javac at $JAVA_HOME/bin/javac cannot run" >&2
+  echo "  set JAVA_HOME to a working JDK" >&2
+  exit 1
+fi
+echo "== toolchain ok (JDK, NDK, shims, gradle, SDK)"
+
 echo "== building the cdylib for ${!TARGETS[*]}"
 for triple in "${!TARGETS[@]}"; do
   # The shims and the NDK bin dir both have to be reachable: the shims are
   # what `cc` invokes, the bin dir is what the shims exec.
+  # The link argument names the API level, so it comes from this script
+  # rather than from a `~/.cargo/config.toml` entry that may target a
+  # different NDK. Passing it here means the script is the one place the
+  # level is decided.
   PATH="$SHIMS:$NDK_BIN:$PATH" \
-    cargo build -p prism-slint --target "$triple" --profile "$PROFILE" --features "$FEATURES"
+    cargo build -p prism-slint --target "$triple" --profile "$PROFILE" --features "$FEATURES" \
+    --config "target.$triple.rustflags=[\"-C\",\"link-arg=--target=${triple%-*}${API_LEVEL}\"]"
 
   abi="${TARGETS[$triple]}"
   src="$ROOT/target/$triple/$PROFILE/libprism_slint.so"
@@ -56,7 +100,5 @@ for triple in "${!TARGETS[@]}"; do
 done
 
 echo "== gradle assembleDebug"
-export JAVA_HOME="${JAVA_HOME:-/usr/lib/jvm/java-17-openjdk}"
-GRADLE="${GRADLE_BIN:-/tmp/gradle-extract/gradle-8.14/bin/gradle}"
 cd "$ROOT/apps/slint/android"
 "$GRADLE" --no-daemon assembleDebug "$@"
