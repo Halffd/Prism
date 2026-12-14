@@ -35,12 +35,26 @@ NDK_BIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
 SHIMS="${ANDROID_CC_SHIMS:-$HOME/android-shims}"
 PROFILE="${PROFILE:-release}"
 
-# The API level the NDK's system libraries are taken from. It has to be a
-# level the sysroot actually has, or the link fails looking for -landroid.
+# The API level the NDK's system libraries are taken from, and the only
+# place it is decided. It must not also appear in `~/.cargo/config.toml`,
+# with or without the linker line: cargo concatenates a config
+# `rustflags` entry with a `--config` override instead of replacing it, so
+# both levels reach the linker. The NDK's own libraries differ per level
+# (`libaaudio` and `libnativewindow` exist at 29 but not at 24), so a
+# stale level there can bind symbols the floor device lacks.
+#
 # 24 is `minSdk` in `app/build.gradle.kts`: the .so is loaded on a device
 # running that, so a higher level here claims symbols the loader on the
 # floor device does not have, and the library silently won't start there.
 API_LEVEL="${ANDROID_API_LEVEL:-24}"
+
+# `--config` only sets rustflags for the crate being built, but a
+# config-level rustflags entry applies to every crate. Keeping this here
+# and out of the config is what makes the level single-sourced.
+#
+# `-j2` is deliberate: this box sits at load 16+ with other agents' builds
+# running, and an unbounded parallel build gets reaped before the link.
+JOBS="${JOBS:-2}"
 
 # rust triple -> android ABI. The names genuinely differ: `armv7a-...` on
 # the NDK side, `armeabi-v7a` in the APK.
@@ -98,7 +112,7 @@ for triple in "${!TARGETS[@]}"; do
   # may target a different NDK. The target is looked up from NDK_TARGET,
   # never assembled from the rust triple — see the comment there.
   PATH="$SHIMS:$NDK_BIN:$PATH" \
-    cargo build -p prism-slint --target "$triple" --profile "$PROFILE" --features "$FEATURES" \
+    cargo build -j"$JOBS" -p prism-slint --target "$triple" --profile "$PROFILE" --features "$FEATURES" \
     --config "target.$triple.rustflags=[\"-C\",\"link-arg=--target=${NDK_TARGET[$triple]}${API_LEVEL}\"]"
 
   abi="${TARGETS[$triple]}"
