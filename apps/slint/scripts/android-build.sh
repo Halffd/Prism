@@ -123,6 +123,7 @@ fi
 echo "== toolchain ok (JDK, NDK, shims, gradle, SDK)"
 
 echo "== building the cdylib for ${!TARGETS[*]}"
+declare -a SKIPPED=()
 for triple in "${!TARGETS[@]}"; do
   # The shims and the NDK bin dir both have to be reachable: the shims are
   # what `cc` invokes, the bin dir is what the shims exec.
@@ -130,9 +131,19 @@ for triple in "${!TARGETS[@]}"; do
   # from this script rather than from a `~/.cargo/config.toml` entry that
   # may target a different NDK. The target is looked up from NDK_TARGET,
   # never assembled from the rust triple — see the comment there.
-  PATH="$SHIMS:$NDK_BIN:$PATH" \
+  #
+  # A failure here is recorded and skipped rather than fatal: 32-bit ARM
+  # cannot build in this environment because skia-bindings' `git-sync-deps`
+  # is blocked by something outside it, and letting that abort the whole run
+  # would throw away the arm64 and x86_64 artifacts it blocks. The APK then
+  # installs only where a library exists, so the missing ABIs are printed.
+  if ! PATH="$SHIMS:$NDK_BIN:$PATH" \
     cargo build -j"$JOBS" -p prism-slint --target "$triple" --profile "$PROFILE" --features "$FEATURES" \
-    --config "target.$triple.rustflags=[\"-C\",\"link-arg=--target=${NDK_TARGET[$triple]}${API_LEVEL}\"]"
+    --config "target.$triple.rustflags=[\"-C\",\"link-arg=--target=${NDK_TARGET[$triple]}${API_LEVEL}\"]"; then
+    echo "  $triple: build failed, skipping this ABI" >&2
+    SKIPPED+=("$triple (${TARGETS[$triple]})")
+    continue
+  fi
 
   abi="${TARGETS[$triple]}"
   src="$ROOT/target/$triple/$PROFILE/libprism_slint.so"
@@ -145,6 +156,11 @@ for triple in "${!TARGETS[@]}"; do
   cp "$src" "$dst/"
   echo "  $triple -> jniLibs/$abi ($(du -h "$dst/libprism_slint.so" | cut -f1))"
 done
+
+if (( ${#SKIPPED[@]} )); then
+  echo "== no library built for: ${SKIPPED[*]}" >&2
+  echo "   the APK will not install on those ABIs" >&2
+fi
 
 echo "== gradle assembleDebug"
 cd "$ROOT/apps/slint/android"
