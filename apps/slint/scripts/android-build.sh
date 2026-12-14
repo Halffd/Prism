@@ -16,7 +16,7 @@
 
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 
 # Both of these must be exported BEFORE the first cargo invocation, not
 # beside the gradle step at the bottom: the slint android backend's build
@@ -81,7 +81,22 @@ FEATURES="${FEATURES:-agent}"
 # checked up front: a fresh shell fails in seconds with the fix, rather than
 # after four targets have compiled.
 GRADLE="${GRADLE_BIN:-/tmp/gradle-extract/gradle-8.14/bin/gradle}"
-for tool in "$JAVA_HOME/bin/javac" "$NDK_BIN/aarch64-linux-android21-clang" "$SHIMS/aarch64-linux-android-clang" "$GRADLE"; do
+
+# Every shim the walk actually uses. The 32-bit ARM target is named twice
+# because `cc` asks for it as `arm-linux-androideabi-clang` while rust's
+# triple is `armv7-linux-androideabi`; both have to exist or the ring
+# build fails deep inside a compile that otherwise looks fine.
+for shim in aarch64-linux-android armv7a-linux-androideabi arm-linux-androideabi x86_64-linux-android i686-linux-android; do
+  for suffix in "" "++"; do
+    if [[ ! -e "$SHIMS/${shim}-clang${suffix}" ]]; then
+      echo "required shim missing: $SHIMS/${shim}-clang${suffix}" >&2
+      echo "  ANDROID_CC_SHIMS selects this directory" >&2
+      exit 1
+    fi
+  done
+done
+
+for tool in "$JAVA_HOME/bin/javac" "$NDK_BIN/aarch64-linux-android21-clang" "$GRADLE"; do
   if [[ ! -e "$tool" ]]; then
     echo "required tool missing: $tool" >&2
     echo "  ANDROID_NDK_ROOT, JAVA_HOME, ANDROID_CC_SHIMS and GRADLE_BIN select these" >&2

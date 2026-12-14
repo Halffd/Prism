@@ -623,7 +623,13 @@ mod agent_integration {
         // settings can raise a specific tool to Allow (see
         // `apply_persisted_permissions`), which is the only way one
         // gets Allow.
-        reg.register_mcp_tools(surface.tools.iter().cloned());
+        reg.register_mcp_tools(
+            surface
+                .tools
+                .iter()
+                .cloned()
+                .map(|t| t as Arc<dyn prism_core::agent::Tool>),
+        );
         if !surface.tools.is_empty() {
             let _ = tx.send(AgentEvent::Notice(format!(
                 "mcp: {} tool(s) registered from {} server config(s)",
