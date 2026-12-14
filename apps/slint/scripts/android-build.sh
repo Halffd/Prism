@@ -37,7 +37,10 @@ PROFILE="${PROFILE:-release}"
 
 # The API level the NDK's system libraries are taken from. It has to be a
 # level the sysroot actually has, or the link fails looking for -landroid.
-API_LEVEL="${ANDROID_API_LEVEL:-29}"
+# 24 is `minSdk` in `app/build.gradle.kts`: the .so is loaded on a device
+# running that, so a higher level here claims symbols the loader on the
+# floor device does not have, and the library silently won't start there.
+API_LEVEL="${ANDROID_API_LEVEL:-24}"
 
 # rust triple -> android ABI. The names genuinely differ: `armv7a-...` on
 # the NDK side, `armeabi-v7a` in the APK.
@@ -45,6 +48,17 @@ declare -A TARGETS=(
   [aarch64-linux-android]=arm64-v8a
   [armv7-linux-androideabi]=armeabi-v7a
   [x86_64-linux-android]=x86_64
+)
+
+# The clang target name, which is a *third* naming scheme and must not be
+# derived from the rust triple by stripping or appending: rust's
+# `armv7-linux-androideabi` has neither the NDK's `armv7a` nor its `-linux-`
+# infix, and the DATADIR-style `aarch64-linux-android` loses its vendor part.
+# Deriving it is how the linker gets handed `aarch64-linux24`.
+declare -A NDK_TARGET=(
+  [aarch64-linux-android]=aarch64-linux-android
+  [armv7-linux-androideabi]=armv7a-linux-androideabi
+  [x86_64-linux-android]=x86_64-linux-android
 )
 
 FEATURES="${FEATURES:-agent}"
@@ -79,13 +93,13 @@ echo "== building the cdylib for ${!TARGETS[*]}"
 for triple in "${!TARGETS[@]}"; do
   # The shims and the NDK bin dir both have to be reachable: the shims are
   # what `cc` invokes, the bin dir is what the shims exec.
-  # The link argument names the API level, so it comes from this script
-  # rather than from a `~/.cargo/config.toml` entry that may target a
-  # different NDK. Passing it here means the script is the one place the
-  # level is decided.
+  # The link argument names the API level and the NDK target, so both come
+  # from this script rather than from a `~/.cargo/config.toml` entry that
+  # may target a different NDK. The target is looked up from NDK_TARGET,
+  # never assembled from the rust triple — see the comment there.
   PATH="$SHIMS:$NDK_BIN:$PATH" \
     cargo build -p prism-slint --target "$triple" --profile "$PROFILE" --features "$FEATURES" \
-    --config "target.$triple.rustflags=[\"-C\",\"link-arg=--target=${triple%-*}${API_LEVEL}\"]"
+    --config "target.$triple.rustflags=[\"-C\",\"link-arg=--target=${NDK_TARGET[$triple]}${API_LEVEL}\"]"
 
   abi="${TARGETS[$triple]}"
   src="$ROOT/target/$triple/$PROFILE/libprism_slint.so"
