@@ -29,8 +29,12 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 # backend fails with a message about javac rather than about the JDK.
 export JAVA_HOME="${JAVA_HOME:-/usr/lib/jvm/java-17-openjdk}"
 export ANDROID_HOME="${ANDROID_HOME:-$HOME/Android/Sdk}"
+# skia-bindings reads `ANDROID_NDK` (not `..._ROOT`, which the NDK itself
+# documents) to locate its own toolchain, and only says so by panicking
+# deep inside a build that has already spent minutes compiling.
+export ANDROID_NDK="${ANDROID_NDK:-$HOME/Android/Sdk/ndk/29.0.13113456}"
 
-NDK_HOME="${ANDROID_NDK_ROOT:-$HOME/Android/Sdk/ndk/29.0.13113456}"
+NDK_HOME="${ANDROID_NDK}"
 NDK_BIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
 SHIMS="${ANDROID_CC_SHIMS:-$HOME/android-shims}"
 PROFILE="${PROFILE:-release}"
