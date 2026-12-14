@@ -507,13 +507,18 @@ impl Tool for ReadFileTool {
 /// swapped final component, which is the documented residual race on
 /// [`ContainedPath`].
 fn read_contained(p: &ContainedPath) -> Result<String, std::io::Error> {
+    // The annotation matters on the non-linux branch, where a bare `None`
+    // carries no information about which `Option<T>` this is: the `match`
+    // below only uses it through `File`'s methods, which it cannot see
+    // until type inference has already failed. On linux the type comes
+    // from `open_final_no_follow`, so only this branch needed the hint.
     #[cfg(target_os = "linux")]
     let file = match open_final_no_follow(p, OpenAccess::Read)? {
         Some(file) => Some(file),
         None => open_by_path(p, OpenAccess::Read)?,
     };
     #[cfg(not(target_os = "linux"))]
-    let file = None;
+    let file: Option<std::fs::File> = None;
 
     match file {
         Some(mut file) => {
@@ -533,13 +538,14 @@ fn read_contained(p: &ContainedPath) -> Result<String, std::io::Error> {
 /// following it, which is what keeps a planted link from being the
 /// target of a write that passed the check.
 fn write_contained(p: &ContainedPath, bytes: &[u8]) -> Result<(), std::io::Error> {
+    // Same as `read_contained`: the non-linux branch needs the type named.
     #[cfg(target_os = "linux")]
     let file = match open_final_no_follow(p, OpenAccess::Write)? {
         Some(file) => Some(file),
         None => open_by_path(p, OpenAccess::Write)?,
     };
     #[cfg(not(target_os = "linux"))]
-    let file = None;
+    let file: Option<std::fs::File> = None;
 
     match file {
         Some(mut file) => {
