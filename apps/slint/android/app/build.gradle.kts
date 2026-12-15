@@ -34,11 +34,11 @@ android {
 
     buildTypes {
         release {
+            // No shrinking: the whole app is the Rust cdylib, and
+            // `NativeActivity` resolves `android_main` by symbol name, so
+            // an obfuscated build loses it. Turning minification on
+            // requires keeping the cdylib's native methods first.
             isMinifyEnabled = false
-            proguardFiles(
-                getDefaultProguardFile("proguard-android-optimize.txt"),
-                "proguard-rules.pro",
-            )
         }
     }
 

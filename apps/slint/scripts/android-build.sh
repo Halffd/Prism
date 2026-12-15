@@ -34,8 +34,7 @@ export ANDROID_HOME="${ANDROID_HOME:-$HOME/Android/Sdk}"
 # deep inside a build that has already spent minutes compiling.
 export ANDROID_NDK="${ANDROID_NDK:-$HOME/Android/Sdk/ndk/29.0.13113456}"
 
-NDK_HOME="${ANDROID_NDK}"
-NDK_BIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+NDK_BIN="${ANDROID_NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin"
 SHIMS="${ANDROID_CC_SHIMS:-$HOME/android-shims}"
 PROFILE="${PROFILE:-release}"
 
@@ -103,7 +102,7 @@ done
 for tool in "$JAVA_HOME/bin/javac" "$NDK_BIN/aarch64-linux-android21-clang" "$GRADLE"; do
   if [[ ! -e "$tool" ]]; then
     echo "required tool missing: $tool" >&2
-    echo "  ANDROID_NDK_ROOT, JAVA_HOME, ANDROID_CC_SHIMS and GRADLE_BIN select these" >&2
+    echo "  ANDROID_NDK, JAVA_HOME, ANDROID_CC_SHIMS and GRADLE_BIN select these" >&2
     exit 1
   fi
 done
@@ -112,9 +111,7 @@ if [[ ! -d "$ANDROID_HOME" ]]; then
   echo "  set ANDROID_HOME" >&2
   exit 1
 fi
-# A JDK present is not the same as a working one: on this box the default
-# `javac` exists but cannot load, which is what the backend actually asks
-# about. Ask it directly.
+# A JDK present is not the same as a working one. Ask it directly.
 if ! "$JAVA_HOME/bin/javac" -version >/dev/null 2>&1; then
   echo "javac at $JAVA_HOME/bin/javac cannot run" >&2
   echo "  set JAVA_HOME to a working JDK" >&2
@@ -123,7 +120,9 @@ fi
 echo "== toolchain ok (JDK, NDK, shims, gradle, SDK)"
 
 echo "== building the cdylib for ${!TARGETS[*]}"
+JNILIBS="$ROOT/apps/slint/android/app/src/main/jniLibs"
 declare -a SKIPPED=()
+COPIED=0
 for triple in "${!TARGETS[@]}"; do
   # The shims and the NDK bin dir both have to be reachable: the shims are
   # what `cc` invokes, the bin dir is what the shims exec.
@@ -137,25 +136,39 @@ for triple in "${!TARGETS[@]}"; do
   # is blocked by something outside it, and letting that abort the whole run
   # would throw away the arm64 and x86_64 artifacts it blocks. The APK then
   # installs only where a library exists, so the missing ABIs are printed.
+  #
+  # A skipped ABI's destination is deleted first, not left alone: a .so
+  # from an earlier run that built successfully would otherwise still be
+  # there, and gradle packages whatever it finds, so the APK would ship
+  # that older binary for an ABI this run failed to produce.
   if ! PATH="$SHIMS:$NDK_BIN:$PATH" \
     cargo build -j"$JOBS" -p prism-slint --target "$triple" --profile "$PROFILE" --features "$FEATURES" \
     --config "target.$triple.rustflags=[\"-C\",\"link-arg=--target=${NDK_TARGET[$triple]}${API_LEVEL}\"]"; then
     echo "  $triple: build failed, skipping this ABI" >&2
     SKIPPED+=("$triple (${TARGETS[$triple]})")
+    rm -rf "$JNILIBS/${TARGETS[$triple]}"
     continue
   fi
 
   abi="${TARGETS[$triple]}"
   src="$ROOT/target/$triple/$PROFILE/libprism_slint.so"
-  dst="$ROOT/apps/slint/android/app/src/main/jniLibs/$abi"
+  dst="$JNILIBS/$abi"
   if [[ ! -f "$src" ]]; then
     echo "  expected $src — cargo reported success but the lib is absent" >&2
     exit 1
   fi
   mkdir -p "$dst"
   cp "$src" "$dst/"
+  COPIED=$((COPIED + 1))
   echo "  $triple -> jniLibs/$abi ($(du -h "$dst/libprism_slint.so" | cut -f1))"
 done
+
+if (( COPIED == 0 )); then
+  echo "no library was produced for any ABI — not running gradle" >&2
+  echo "  an APK built from the previous jniLibs content would not contain" >&2
+  echo "  any library from this run" >&2
+  exit 1
+fi
 
 if (( ${#SKIPPED[@]} )); then
   echo "== no library built for: ${SKIPPED[*]}" >&2
