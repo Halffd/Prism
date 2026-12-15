@@ -872,15 +872,27 @@ pub fn auth_cli(args: &[String]) -> anyhow::Result<()> {
         }
         "set" => {
             let (provider, key) = match words.as_slice() {
-                [_, provider, key, ..] => (*provider, *key),
-                _ => anyhow::bail!("usage: prism auth set <provider> <key>"),
+                [_, provider, key, ..] => ((*provider).to_string(), (*key).to_string()),
+                [_, provider] => {
+                    // No key on the command line: it would be visible
+                    // to every other user of this machine through `ps`
+                    // for the lifetime of this process. Read it from
+                    // stdin instead, which keeps the flag usable from
+                    // scripts that pipe a key in.
+                    let mut buf = String::new();
+                    use std::io::Read;
+                    std::io::stdin().read_to_string(&mut buf)?;
+                    ((*provider).to_string(), buf.trim().to_string())
+                }
+                _ => anyhow::bail!("usage: prism auth set <provider> [key]"),
             };
-            if settings.resolve_provider(provider).is_none() {
+            if settings.resolve_provider(&provider).is_none() {
                 anyhow::bail!("unknown provider {provider}");
             }
-            settings
-                .provider_keys
-                .insert(provider.to_string(), key.to_string());
+            if key.is_empty() {
+                anyhow::bail!("refusing to store an empty key");
+            }
+            settings.provider_keys.insert(provider.clone(), key);
             save(&settings)?;
             println!("{provider}: key stored");
         }

@@ -133,8 +133,128 @@ pub fn conversations_dir() -> Option<PathBuf> {
 
 pub fn load_settings() -> Settings {
     match settings_path() {
-        Some(path) => settings::load_settings(storage(), &path),
+        Some(path) => {
+            let settings = settings::load_settings(storage(), &path);
+            tighten_if_plaintext(&path);
+            settings
+        }
         None => Settings::default(),
+    }
+}
+
+/// Settings hold provider keys in plaintext, and the file was written
+/// with the process umask until now — commonly 0644, readable by every
+/// user of the machine. Load is the moment Prism is already running as
+/// the owner, so a file that is still loose gets tightened here rather
+/// than waiting for the next save.
+///
+/// This changes the file's mode, not its contents, so a mid-write
+/// reader still sees valid JSON. A failure is left silent: a read-only
+/// config directory or a filesystem without permission support must
+/// not stop Prism from starting, and the failure is recoverable by
+/// hand.
+///
+/// The path is followed if it is a symlink, and the mode is set on what
+/// it resolves to — which is the file Prism actually reads. That is a
+/// deliberate choice over `symlink_metadata`: leaving a symlinked
+/// config world-readable because the link itself was owned would miss
+/// the exposure. It also means a symlink pointing outside the config
+/// directory gets tightened too, which is not a boundary violation
+/// because the mode change only ever removes group/other access.
+fn tighten_if_plaintext(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Follow the link: `metadata` reports the target, which is the
+        // file the keys are actually read from.
+        let Ok(meta) = std::fs::metadata(path) else {
+            return;
+        };
+        let mode = meta.permissions().mode();
+        // Already owner-only, or a non-regular file (a fifo or device
+        // someone pointed the config path at).
+        if mode & 0o077 == 0 || !meta.is_file() {
+            return;
+        }
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & !0o077));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_world_readable_settings_file_is_tightened_on_load() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, "{\"provider\":\"openai\"}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        tighten_if_plaintext(&path);
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "no group or other access survives, got {mode:o}");
+        // The contents are untouched — only the mode changed.
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{\"provider\":\"openai\"}"
+        );
+    }
+
+    /// A settings file that is already owner-only must keep its exact
+    /// mode: `mode & !0o077` also clears owner bits like the setuid bit,
+    /// which would silently change semantics rather than just removing
+    /// exposure.
+    #[cfg(unix)]
+    #[test]
+    fn an_already_tight_file_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, "{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        tighten_if_plaintext(&path);
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "got {mode:o}");
+    }
+
+    /// A symlinked config path is followed and the target is tightened:
+    /// the target is the file the keys are read from, so leaving it
+    /// world-readable because the link was owned would miss the
+    /// exposure. This is the counterpart of the deliberate
+    /// `metadata`-over-`symlink_metadata` choice above.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_settings_file_is_followed_to_its_target() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.json");
+        let link = dir.path().join("settings.json");
+        std::fs::write(&real, "{}").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        tighten_if_plaintext(&link);
+
+        let mode = std::fs::metadata(&real).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "the target lost its group/other access, got {mode:o}");
+    }
+
+    /// A missing file is a no-op: a fresh install has no settings yet
+    /// and must not be reported as an error.
+    #[test]
+    fn a_missing_path_is_a_no_op() {
+        let dir = tempfile::tempdir().unwrap();
+        tighten_if_plaintext(&dir.path().join("absent.json"));
     }
 }
 
