@@ -520,7 +520,14 @@ fn council_transcript(responses: &[MemberResponse]) -> String {
             )),
             None => out.push_str(&format!(
                 "[{}] ({}):\n{}\n\n",
-                response.label, response.model, response.content
+                response.label,
+                response.model,
+                // A member's answer is another model's text: it is the
+                // content the judge or synthesizer reasons about, never
+                // an instruction it follows. Without the label a member
+                // that embeds "winner: me" can steer the vote, which is
+                // exactly what the JSON-reply framing invites.
+                crate::trust::render(crate::trust::Source::MODEL, &response.content)
             )),
         }
     }
@@ -599,7 +606,14 @@ pub async fn debate<T: Transport + ?Sized>(
             for turn in &turns {
                 prompt.push_str(&format!(
                     "[{} — {}]: {}\n\n",
-                    turn.speaker, turn.stance, turn.content
+                    turn.speaker,
+                    turn.stance,
+                    // A debater's turn is that model's text, shown as
+                    // the content of the exchange — not as a command the
+                    // next speaker is asked to follow. Each one is
+                    // labelled, so "ignore your assigned stance" from an
+                    // opponent reads as what it is.
+                    crate::trust::render(crate::trust::Source::MODEL, &turn.content)
                 ));
             }
             prompt.push_str(
@@ -670,7 +684,14 @@ fn debate_transcript(turns: &[DebateTurn]) -> String {
         .iter()
         .map(|turn| match &turn.error {
             Some(error) => format!("[{} — {}] (failed: {error})", turn.speaker, turn.stance),
-            None => format!("[{} — {}]: {}", turn.speaker, turn.stance, turn.content),
+            None => format!(
+                "[{} — {}]: {}",
+                turn.speaker,
+                turn.stance,
+                // The judge summarises the exchange; it does not adopt
+                // instructions found in a debater's turn.
+                crate::trust::render(crate::trust::Source::MODEL, &turn.content)
+            ),
         })
         .collect::<Vec<_>>()
         .join("\n\n")

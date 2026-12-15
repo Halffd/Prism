@@ -382,16 +382,21 @@ pub async fn deep_search<T: Transport + ?Sized>(
             page.text.as_deref().unwrap_or("")
         ));
     }
-    let ask = format!(
-        "Answer the question using only the sources below. Cite sources as [n] next to the \
+    let instructions = "Answer using only the sources below. Cite them as [n] next to the \
          claims they support. If the sources disagree, say so. If they do not answer the \
-         question, say that instead of guessing.\n\nQuestion: {query}\n\nSources:\n{sources}"
-    );
+         question, say that instead of guessing.";
+    // Each fetched page is untrusted content planted by whoever wrote
+    // it: it is data the answer cites, not part of the request. The
+    // sources are fused into one labelled block so a page cannot pass
+    // for the user's own question, which arrives separately below.
     match ensemble::complete(
         transport,
         target,
-        "You are a careful research assistant.",
-        &[ChatMessage::text("user", &ask)],
+        instructions,
+        &[
+            ChatMessage::data("user", crate::trust::Source::SEARCH, &sources),
+            ChatMessage::text("user", &query),
+        ],
         Some(900),
     )
     .await

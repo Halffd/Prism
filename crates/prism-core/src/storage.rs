@@ -30,7 +30,30 @@ impl Storage for FsStorage {
         let mut tmp_name = path.as_os_str().to_os_string();
         tmp_name.push(".tmp");
         let tmp = PathBuf::from(tmp_name);
-        std::fs::write(&tmp, contents)?;
+        // The temp file is created with the write's final permission
+        // from the start, not corrected after. `std::fs::write` uses the
+        // process umask, which on many systems is 0022 — every file this
+        // writes, including settings.json holding provider keys, is
+        // world-readable until something else fixes it. Restrictive here
+        // means the plaintext is never briefly exposed.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)
+                .and_then(|mut f| {
+                    use std::io::Write;
+                    f.write_all(contents.as_bytes())
+                })?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&tmp, contents)?;
+        }
         match std::fs::rename(&tmp, path) {
             Ok(()) => Ok(()),
             Err(e) => {

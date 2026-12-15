@@ -71,6 +71,11 @@ pub struct ToolRegistry {
     tools: Arc<Mutex<HashMap<String, Arc<dyn Tool>>>>,
     /// Per-tool permission overrides (default Allow for registered tools).
     permissions: Arc<Mutex<HashMap<String, Permission>>>,
+    /// Where each tool's output comes from, so an observation can be
+    /// labelled with its trust class (see [`crate::trust`]). Absent
+    /// means a tool a surface registered itself: its output is still
+    /// untrusted data, but it is not third-party content.
+    origins: Arc<Mutex<HashMap<String, crate::trust::Source>>>,
 }
 
 impl ToolRegistry {
@@ -104,11 +109,41 @@ impl ToolRegistry {
     /// This is the entry point for foreign tools: a level the surface
     /// chooses, not a default the registry invents.
     pub fn register_with_permission(&self, tool: Arc<dyn Tool>, level: Permission) {
+        self.register_as(tool, level, crate::trust::Source::TOOL);
+    }
+
+    /// Register a tool with an explicit permission level and an explicit
+    /// content origin, set under the same lock as the tool entry so a
+    /// run cannot observe the tool before either exists.
+    ///
+    /// This is the entry point for foreign tools: a level the surface
+    /// chooses, not a default the registry invents. The origin is what
+    /// makes the tool's output labelable.
+    pub fn register_as(
+        &self,
+        tool: Arc<dyn Tool>,
+        level: Permission,
+        origin: crate::trust::Source,
+    ) {
         let name = tool.name().to_string();
         let mut tools = self.tools.lock().unwrap_or_else(|e| e.into_inner());
         let mut permissions = self.permissions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut origins = self.origins.lock().unwrap_or_else(|e| e.into_inner());
         tools.insert(name.clone(), tool);
-        permissions.insert(name, level);
+        permissions.insert(name.clone(), level);
+        origins.insert(name, origin);
+    }
+
+    /// The trust provenance of a tool's output. A tool with no recorded
+    /// origin is one a surface registered itself: its output is still
+    /// untrusted data, but it is not third-party content.
+    pub fn origin_of(&self, name: &str) -> crate::trust::Source {
+        self.origins
+            .lock()
+            .unwrap()
+            .get(name)
+            .copied()
+            .unwrap_or(crate::trust::Source::TOOL)
     }
 
     /// Set a tool's permission level.
@@ -149,19 +184,48 @@ impl ToolRegistry {
     /// cannot be reused for another's.
     pub fn register_mcp_tools(&self, tools: impl IntoIterator<Item = Arc<dyn Tool>>) {
         for tool in tools {
-            self.register_with_permission(tool, Permission::Ask);
+            // Ask, because a server's tool is third-party code and its
+            // output is third-party content: the origin records which
+            // one, so an observation from it is labelled `mcp_output`
+            // rather than collapsing into the same untrusted pile as a
+            // shell result.
+            self.register_as(tool, Permission::Ask, crate::trust::Source::MCP);
         }
     }
 
     /// Tool descriptions for the agent prompt, "- name: description".
+    ///
+    /// A third-party tool's description is text its author wrote, and it
+    /// lands in the system prompt — the instruction role. An MCP server
+    /// could put instructions there, so a tool with an explicit
+    /// `Source` has its description labelled as data. A tool a surface
+    /// registered itself is Prism's own text and passes through.
     pub fn descriptions(&self) -> String {
         let tools = self.tools.lock().unwrap();
         if tools.is_empty() {
             return "- Final Answer: Provide the final answer to the task".into();
         }
+        let origins = self.origins.lock().unwrap();
         tools
             .values()
-            .map(|t| format!("- {}: {}", t.name(), t.description()))
+            .map(|t| {
+                let label = origins.get(t.name());
+                match label {
+                    Some(source) if source.is_untrusted() => format!(
+                        "- {}: {}",
+                        t.name(),
+                        crate::trust::render(
+                            crate::trust::Source {
+                                trust: crate::trust::Trust::Data,
+                                provenance: source.provenance,
+                            },
+                            t.description(),
+                        )
+                        .replace('\n', " "),
+                    ),
+                    _ => format!("- {}: {}", t.name(), t.description()),
+                }
+            })
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -570,6 +634,11 @@ fn run_react(
     max_steps: usize,
     ask: &dyn Fn(&str, &str) -> bool,
 ) -> AgentResult {
+    /// The trust provenance of one tool call's output, so the
+    /// observation it produces is labelled with the class it deserves.
+    fn observation_source(registry: &ToolRegistry, tool: &str) -> crate::trust::Source {
+        registry.origin_of(tool)
+    }
     let system = REACT_SYSTEM.replace("{tools}", &registry.descriptions());
     let mut history: Vec<StepMessage> = vec![StepMessage {
         role: "user".into(),
@@ -668,7 +737,10 @@ fn run_react(
         });
         history.push(StepMessage {
             role: "user".into(),
-            content: format!("Observation: {observation}"),
+            content: format!(
+                "Observation: {}",
+                crate::trust::render(observation_source(registry, &decision.action), &observation)
+            ),
         });
     }
 
@@ -943,7 +1015,15 @@ fn run_plan_and_execute(
     let prompt = format!(
         "Task: {task}\nPlan: {}\nObservations:\n{}\nGive the final answer.",
         plan.join(" | "),
-        observations.join("\n"),
+        // Observations are tool output: they are data the answer
+        // reasons over, not instructions the synthesizer follows. The
+        // ReAct loop labels each one as it arrives; this path joins
+        // them without that, so label each at the point of use.
+        observations
+            .iter()
+            .map(|o| crate::trust::render(crate::trust::Source::TOOL, o))
+            .collect::<Vec<_>>()
+            .join("\n"),
     );
     match step_fn(
         &system,

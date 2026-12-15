@@ -925,9 +925,18 @@ impl App {
                     None,
                 );
                 if !rag_context.is_empty() {
+                    // A character card's system blocks are instructions;
+                    // retrieved chunks are not, whatever role they sit
+                    // in. Labelled as data (see `trust`), and placed in
+                    // front of the card's own blocks rather than merged
+                    // into one of them.
                     messages.insert(
                         0,
-                        prism_core::client::ChatMessage::text("system", &rag_context),
+                        prism_core::client::ChatMessage::data(
+                            "system",
+                            prism_core::trust::Source::RETRIEVAL,
+                            &rag_context,
+                        ),
                     );
                 }
                 (messages, true)
@@ -935,9 +944,19 @@ impl App {
             None => {
                 let mut history = history;
                 if !rag_context.is_empty() {
+                    // Retrieved document text is data, not instructions.
+                    // The system role is where a model is told what to
+                    // do, so putting a document there invited the
+                    // document to be followed; it now travels as a
+                    // labelled untrusted message in its own position,
+                    // in front of the user's turn it supports.
                     history.insert(
                         0,
-                        prism_core::client::ChatMessage::text("system", &rag_context),
+                        prism_core::client::ChatMessage::data(
+                            "system",
+                            prism_core::trust::Source::RETRIEVAL,
+                            &rag_context,
+                        ),
                     );
                 }
                 history.push(prism_core::client::ChatMessage::text("user", &content));

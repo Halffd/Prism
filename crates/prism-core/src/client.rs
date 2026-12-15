@@ -48,6 +48,25 @@ impl ChatMessage {
             images,
         }
     }
+
+    /// A message whose content is untrusted data, not an instruction.
+    ///
+    /// The trust label goes into the message's own text (see
+    /// [`crate::trust`]) because the wire shape has nowhere else to put
+    /// it. Never use this for a person's own turn: [`Self::text`] is
+    /// that path, and a user's task is not data.
+    ///
+    /// The role is still whatever the transport requires — this is the
+    /// content's provenance, not its position. A `user` role here means
+    /// "the model is about to see this text", not "this is what the
+    /// user asked for".
+    pub fn data(role: &str, source: crate::trust::Source, content: &str) -> Self {
+        Self {
+            role: role.to_string(),
+            content: crate::trust::render(source, content),
+            images: Vec::new(),
+        }
+    }
 }
 
 /// Request for direct (OpenAI-compatible) streaming.
