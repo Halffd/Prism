@@ -245,10 +245,16 @@ pub fn serve() -> anyhow::Result<()> {
     loop {
         // One event or one tick, the same cadence the interactive loop
         // uses, so timers and spinners behave identically.
+        //
+        // Falling through after an event is load-bearing: a `continue`
+        // here skipped the render below, so input changed the App but
+        // the shell was never sent a frame and the TUI looked frozen.
+        // Keys also starved the tick, so nothing repainted until the
+        // terminal went quiet — the exact "TUI cannot receive commands"
+        // symptom, though the commands were handled all along.
         match rx.recv_timeout(Duration::from_millis(TICK_MILLIS)) {
             Ok(ev) => {
                 app.handle(ev, &tx);
-                continue;
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 tick += 1;
