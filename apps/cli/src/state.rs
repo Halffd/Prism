@@ -464,11 +464,28 @@ impl App {
         if !book.active.is_empty() {
             app.machine_id = book.active.clone();
         }
-        app.status = format!(
-            "ready · {} · {}",
-            app.settings.provider,
-            app.effective_model()
-        );
+        // Auto-detect local inference servers when no API key is configured.
+        // This is the "just works" path: a user with Ollama or llama.cpp
+        // running should not have to configure anything to start chatting.
+        if app.settings.provider == "openai" && app.settings.key_for("openai").is_empty() {
+            let base_urls = std::collections::HashMap::new();
+            let reachable = host::reachable_locals(&base_urls);
+            if let Some(first) = reachable.first() {
+                app.settings.provider = first.clone();
+                app.status = format!(
+                    "auto-detected {} · {}",
+                    first,
+                    app.effective_model()
+                );
+            }
+        }
+        if app.status.is_empty() {
+            app.status = format!(
+                "ready · {} · {}",
+                app.settings.provider,
+                app.effective_model()
+            );
+        }
         app
     }
 
