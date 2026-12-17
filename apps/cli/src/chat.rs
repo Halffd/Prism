@@ -659,13 +659,20 @@ pub mod agent_job {
         // Opted-in guarded shell: the sandbox policy is the permission
         // boundary, so the tool registers at the default Allow and every
         // call runs guard → denylist → enforced subprocess.
-        #[cfg(all(target_os = "linux", feature = "native-transport"))]
+        //
+        // `native-transport` is a prism-core feature, not a prism-cli
+        // feature. `#[cfg(feature = "native-transport")]` here was always
+        // false because apps/cli/Cargo.toml declares no such feature, so
+        // GuardedShellTool never registered and the agent could not run
+        // shell commands. Checking the target OS alone is correct: the
+        // dependency's native-transport is enabled in Cargo.toml.
+        #[cfg(target_os = "linux")]
         if let Some((res, _used)) = sandbox {
             registry.register(std::sync::Arc::new(prism_core::sandbox::GuardedShellTool {
                 res: res.clone(),
             }));
         }
-        #[cfg(not(all(target_os = "linux", feature = "native-transport")))]
+        #[cfg(not(target_os = "linux"))]
         {
             // Policy posture was validated before spawn; neither the
             // guard nor the enforcement layer exists on this host, so
