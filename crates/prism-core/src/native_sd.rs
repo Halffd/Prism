@@ -105,7 +105,11 @@ fn render_cell(req: &MediaRequest, seed: u64, width: u32, height: u32) -> Vec<u8
     );
     let seed = seed ^ prompt_hash.rotate_left(17);
 
-    let hue = (prompt_hash % 360) as f32 / 360.0;
+    // Mix the seed into the hue so different seeds produce different
+    // colors for the same prompt — without this the output is a
+    // single-color blob regardless of the seed.
+    let seed_hash = fnv1a(&seed.to_string(), 0x9E37_79B9_7F4A_7C15);
+    let hue = ((prompt_hash ^ seed_hash) % 360) as f32 / 360.0;
     let hue_span = 0.08 + ((prompt_hash >> 8) % 40) as f32 / 360.0;
     let saturation = 0.55 + ((prompt_hash >> 16) % 30) as f32 / 100.0;
     let negative_shift = ((negative_hash % 17) as f32 - 8.0) / 100.0;
