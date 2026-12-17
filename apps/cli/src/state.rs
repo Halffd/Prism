@@ -1775,10 +1775,41 @@ impl App {
                             self.push_message("system", &format!("bg {name} failed ({id}): {e}"));
                         }
                     }
+                } else if arg == "config" {
+                    // Show the current agent configuration and how to
+                    // edit it. The config lives in mcp.json subagents.
+                    let path = prism_core::mcp::config_path()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "(no mcp.json)".into());
+                    self.push_message("system", &format!("agents config: {}", path));
+                    self.push_message(
+                        "system",
+                        "edit subagents in mcp.json; fields: name, description, forced_model, tool_allowlist",
+                    );
+                    for (i, name) in registry.names().iter().enumerate() {
+                        if let Some(spec) = registry.get(name) {
+                            let model = spec
+                                .forced_model
+                                .as_deref()
+                                .unwrap_or("(session default)");
+                            let tools = if spec.tool_allowlist.is_empty() {
+                                "(all)".to_string()
+                            } else {
+                                spec.tool_allowlist.join(", ")
+                            };
+                            self.push_message(
+                                "system",
+                                &format!("  {}. {} — {} | model: {} | tools: {}", i + 1, name, spec.description, model, tools),
+                            );
+                        }
+                    }
+                    for w in &warnings {
+                        self.push_message("system", &format!("agents config warning: {w}"));
+                    }
                 } else {
                     self.push_message(
                         "system",
-                        "usage: /agents [list] | /agents spawn <name> <task>",
+                        "usage: /agents [list] | /agents spawn <name> <task> | /agents config",
                     );
                 }
             }
