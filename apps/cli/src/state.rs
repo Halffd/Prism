@@ -3367,9 +3367,57 @@ impl App {
         }
         if text.starts_with('/') {
             self.run_command(&text, tx);
+        } else if self.imode == prism_core::modes::Mode::Shell {
+            self.run_shell(&text, tx);
         } else {
             self.send_message(&text, tx);
         }
+    }
+
+    /// Shell mode: run the typed command directly, no LLM involved.
+    fn run_shell(&mut self, command: &str, tx: &std::sync::mpsc::Sender<Event>) {
+        self.conv.messages.push(prism_core::conversations::StoredMessage {
+            role: "user".into(),
+            content: format!("$ {}", command),
+            thinking: None,
+            id: None,
+            tags: Vec::new(),
+            read: true,
+            edited_at: None,
+        });
+        let cmd = command.to_string();
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let output = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&cmd)
+                .output();
+            let text = match output {
+                Ok(out) => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let mut s = stdout.to_string();
+                    if !stderr.is_empty() {
+                        if !s.is_empty() {
+                            s.push('\n');
+                        }
+                        s.push_str(&stderr);
+                    }
+                    if !out.status.success() {
+                        s.push_str(&format!("\n[exit {}]", out.status.code().unwrap_or(-1)));
+                    }
+                    s
+                }
+                Err(e) => format!("failed to run: {}", e),
+            };
+            let _ = tx.send(Event::Stream(prism_core::client::StreamEvent::Chunk(text)));
+            let _ = tx.send(Event::Stream(prism_core::client::StreamEvent::Done));
+        });
+        self.streaming = Some(crate::state::StreamState {
+            aborted: false,
+            started: std::time::Instant::now(),
+        });
+        self.status = format!("running: {}", command);
     }
 
     /// Insert one character into the line the cursor is on. The cursor

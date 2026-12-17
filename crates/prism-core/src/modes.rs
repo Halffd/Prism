@@ -38,6 +38,9 @@ pub enum Mode {
     Daemon,
     /// Media generation screens (image/video/audio/OCR).
     Generative,
+    /// Direct shell command execution — no LLM, no tools, just run
+    /// the command and show the output.
+    Shell,
 }
 
 impl Default for Mode {
@@ -56,6 +59,7 @@ impl Mode {
             Mode::Creative,
             Mode::Daemon,
             Mode::Generative,
+            Mode::Shell,
         ]
     }
 
@@ -67,6 +71,7 @@ impl Mode {
             Mode::Creative => "creative",
             Mode::Daemon => "daemon",
             Mode::Generative => "generative",
+            Mode::Shell => "shell",
         }
     }
 
@@ -78,6 +83,7 @@ impl Mode {
             Mode::Creative => "Creative",
             Mode::Daemon => "Daemon",
             Mode::Generative => "Generative",
+            Mode::Shell => "Shell",
         }
     }
 
@@ -99,6 +105,7 @@ impl Mode {
             Mode::Creative => "Character cards and roleplay",
             Mode::Daemon => "Long-running tasks and triggers",
             Mode::Generative => "Images, video, audio, OCR",
+            Mode::Shell => "Direct shell commands, no LLM",
         }
     }
 }
@@ -431,6 +438,17 @@ impl Mode {
                     .collect(),
                 style: ModeStyle::AssetDescription,
                 persistence: Persistence::JobQueue,
+            },
+            Mode::Shell => ModeTraits {
+                tools: true,
+                card_prompt: false,
+                media: false,
+                tasks: false,
+                strategy: false,
+                subagents: false,
+                commands: Vec::new(),
+                style: ModeStyle::TerseExecution,
+                persistence: Persistence::Session,
             },
         }
     }

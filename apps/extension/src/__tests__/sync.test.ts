@@ -6,6 +6,7 @@ import {
   clearData,
   parseImport,
   downloadEnvelope,
+  withoutSecrets,
 } from '../chat/sync';
 import {
   getChatSessions,
@@ -83,6 +84,60 @@ describe('extension sync', () => {
       const env = await exportData(() => ({}));
       expect(env.conversations).toEqual([]);
       expect(env.prompts).toEqual([]);
+    });
+
+    it('never writes provider keys into the exported file', async () => {
+      mockDb.getChatSessions.mockResolvedValue([]);
+      mockDb.getPromptShortcuts.mockResolvedValue([]);
+      const env = await exportData(() => ({
+        defaultProvider: 'openai',
+        model: 'gpt-4o',
+        providerKeys: {
+          openai: 'sk-live-SECRET-VALUE',
+          'prism-api': 'tok-SECRET-TOKEN',
+        },
+        prismApiToken: 'bearer-SECRET',
+      }));
+
+      // The envelope's settings carry the non-secret config...
+      expect(env.settings.defaultProvider).toBe('openai');
+      expect(env.settings.model).toBe('gpt-4o');
+      // ...and no secret value survives anywhere in the serialized file.
+      const serialized = JSON.stringify(env);
+      expect(serialized).not.toContain('sk-live-SECRET-VALUE');
+      expect(serialized).not.toContain('tok-SECRET-TOKEN');
+      expect(serialized).not.toContain('bearer-SECRET');
+    });
+  });
+
+  describe('withoutSecrets', () => {
+    it('drops every secret field and keeps everything else', () => {
+      const out = withoutSecrets({
+        provider: 'openai',
+        model: 'gpt-4o',
+        providerKeys: { openai: 'sk-live-1' },
+        apiKey: 'sk-live-2',
+        api_key: 'sk-live-3',
+        prismApiToken: 'tok-live',
+        token: 'tok-2',
+      });
+      expect(out).toEqual({ provider: 'openai', model: 'gpt-4o' });
+    });
+
+    it('preserves unknown fields, so new settings are not lost', () => {
+      const out = withoutSecrets({ aNewSetting: 'value', temperature: 0.7 });
+      expect(out).toEqual({ aNewSetting: 'value', temperature: 0.7 });
+    });
+
+    it('returns a new object rather than mutating the caller\'s config', () => {
+      const input = { provider: 'openai', providerKeys: { openai: 'sk-live' } };
+      const out = withoutSecrets(input);
+      expect(out).not.toBe(input);
+      expect(input.providerKeys).toEqual({ openai: 'sk-live' });
+    });
+
+    it('keeps an empty config empty', () => {
+      expect(withoutSecrets({})).toEqual({});
     });
   });
 

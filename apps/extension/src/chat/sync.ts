@@ -24,6 +24,37 @@ import {
   deletePromptShortcut,
 } from '@prism/shared-db';
 
+/** Fields that must never reach an export file, flagged as a static
+ *  lookup rather than a Set: the membership never changes at runtime. */
+const SECRET_FIELDS: Record<string, true> = {
+  providerKeys: true,
+  apiKey: true,
+  api_key: true,
+  prismApiToken: true,
+  token: true,
+};
+
+/** Strip secret-bearing fields from a config object before it is
+ *  written into an export envelope. Unknown keys are preserved (the
+ *  envelope ignores them on import), so a config shape that grows does
+ *  not silently lose its non-secret settings.
+ *
+ *  The envelope's `settings` is cast from whatever object the caller
+ *  hands over, so anything it passes is serialized into the file. This
+ *  is the boundary that makes "keys never leave this machine" a
+ *  property of the write path rather than of every caller remembering
+ *  to project first. */
+export function withoutSecrets(
+  settings: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(settings)) {
+    if (SECRET_FIELDS[key] === true) continue;
+    out[key] = value;
+  }
+  return out;
+}
+
 /** Download a string as a file (browser extension context). */
 export function downloadEnvelope(envelope: SyncEnvelope, filename: string): void {
   const blob = new Blob([JSON.stringify(envelope, null, 2)], {
@@ -65,7 +96,7 @@ export async function exportData(
     ...(p.category ? { category: p.category } : {}),
     ...(p.createdAt ? { created_at: p.createdAt } : {}),
   }));
-  const settings = getSettings();
+  const settings = withoutSecrets(getSettings());
   return makeEnvelope(
     conversations,
     prompts,

@@ -86,6 +86,7 @@ pub mod transport;
 #[cfg(feature = "native-transport")]
 pub mod workspace;
 pub mod trust;
+pub mod secrets;
 
 pub use client::{
     ApiChatRequest, ChatMessage, ModelsEvent, ModelsRequest, OllamaChatRequest, OllamaLine,

@@ -38,6 +38,7 @@ pub fn default_system_prompt(mode: Mode) -> &'static str {
             "You are a background daemon. Complete the scheduled task with the tools available and report the result."
         }
         Mode::Generative => "You are a media generation assistant.",
+        Mode::Shell => "You are a shell executor. Run the command the user typed and return its output verbatim.",
     }
 }
 
