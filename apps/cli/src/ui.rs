@@ -7,6 +7,19 @@
 use crate::state::{App, Mode};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
+
+// A modern terminal palette: dark background, accent colors that pop.
+const BG: Color = Color::Rgb(18, 18, 20);
+const FG: Color = Color::Rgb(220, 220, 225);
+const ACCENT: Color = Color::Rgb(130, 100, 255);  // purple
+const ACCENT_DIM: Color = Color::Rgb(90, 70, 180);
+const SUCCESS: Color = Color::Rgb(80, 200, 120);
+const WARN: Color = Color::Rgb(240, 180, 60);
+const ERROR: Color = Color::Rgb(240, 80, 80);
+const MUTED: Color = Color::Rgb(100, 100, 110);
+const BORDER: Color = Color::Rgb(50, 50, 60);
+const BORDER_ACTIVE: Color = Color::Rgb(130, 100, 255);
+const SELECTION_BG: Color = Color::Rgb(40, 35, 70);
 use ratatui::text::{Line as RtLine, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
 use ratatui::Frame;
@@ -268,11 +281,11 @@ fn draw_conversations(f: &mut Frame, app: &App, area: Rect) {
                 t
             };
             let style = if i == app.selected {
-                Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+                Style::new().fg(ACCENT).add_modifier(Modifier::BOLD).bg(SELECTION_BG)
             } else if m.id == app.conv.id {
-                Style::new().fg(Color::Green)
+                Style::new().fg(SUCCESS)
             } else {
-                Style::new().fg(Color::DarkGray)
+                Style::new().fg(MUTED)
             };
             ListItem::new(RtLine::from(Span::styled(
                 format!(
@@ -285,10 +298,13 @@ fn draw_conversations(f: &mut Frame, app: &App, area: Rect) {
         })
         .collect();
 
-    let list = List::new(items).block(Block::new().borders(Borders::ALL).title(Span::styled(
-        " conversations ",
-        Style::new().fg(Color::Cyan),
-    )));
+    let list = List::new(items).block(
+        Block::new()
+            .borders(Borders::ALL)
+            .border_style(Style::new().fg(BORDER))
+            .title(Span::styled(" conversations ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)))
+            .style(Style::new().bg(BG)),
+    );
     f.render_widget(list, area);
 }
 
@@ -334,14 +350,14 @@ fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect) {
                 push_wrapped(
                     &mut lines,
                     &wrap_text(&format!("{marker}you ▸ {}", msg.content), inner_w),
-                    Style::new().fg(Color::Cyan),
+                    Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
                 );
             }
             "system" => {
                 push_wrapped(
                     &mut lines,
                     &wrap_text(&format!("{marker}· {}", msg.content), inner_w),
-                    Style::new().fg(Color::Yellow).add_modifier(Modifier::DIM),
+                    Style::new().fg(WARN).add_modifier(Modifier::DIM),
                 );
             }
             _ => {
@@ -349,13 +365,13 @@ fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect) {
                     push_wrapped(
                         &mut lines,
                         &wrap_text(&format!("{marker}· thinking ·"), inner_w),
-                        Style::new().fg(Color::Magenta).add_modifier(Modifier::DIM),
+                        Style::new().fg(ACCENT_DIM).add_modifier(Modifier::DIM),
                     );
                     push_wrapped(
                         &mut lines,
                         &wrap_text(think, inner_w.saturating_sub(2)),
                         Style::new()
-                            .fg(Color::DarkGray)
+                            .fg(MUTED)
                             .add_modifier(Modifier::ITALIC),
                     );
                 }
@@ -366,7 +382,7 @@ fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect) {
                 push_wrapped(
                     &mut lines,
                     &wrap_text(&format!("{marker}prism ▸ {content}"), inner_w),
-                    Style::new().fg(Color::White),
+                    Style::new().fg(FG),
                 );
             }
         }
@@ -393,7 +409,9 @@ fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect) {
     };
     let block = Block::new()
         .borders(Borders::ALL)
-        .title(Span::styled(title, Style::new().fg(Color::Cyan)));
+        .border_style(Style::new().fg(BORDER))
+        .title(Span::styled(title, Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)))
+        .style(Style::new().bg(BG));
     let paragraph = Paragraph::new(lines)
         .block(block)
         .wrap(Wrap { trim: false })
@@ -569,15 +587,17 @@ fn draw_details(f: &mut Frame, app: &App, area: Rect) {
     }
     let block = Block::new()
         .borders(Borders::ALL)
-        .title(Span::styled(" session ", Style::new().fg(Color::Cyan)));
+        .border_style(Style::new().fg(BORDER))
+        .title(Span::styled(" session ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)))
+        .style(Style::new().bg(BG));
     let paragraph = Paragraph::new(rows).block(block).wrap(Wrap { trim: false });
     f.render_widget(paragraph, area);
 }
 
 fn kv(k: &str, v: &str) -> RtLine<'static> {
     RtLine::from(vec![
-        Span::styled(format!("{k:>12} "), Style::new().fg(Color::DarkGray)),
-        Span::styled(v.to_string(), Style::new().fg(Color::Gray)),
+        Span::styled(format!("{k:>12} "), Style::new().fg(MUTED)),
+        Span::styled(v.to_string(), Style::new().fg(FG)),
     ])
 }
 
@@ -603,22 +623,30 @@ fn draw_composer(f: &mut Frame, app: &App, area: Rect) {
     } else {
         format!(" {} · composer ", app.imode.label())
     };
-    let block = Block::new().borders(Borders::ALL).title(Span::styled(
-        title,
-        Style::new().fg(if app.is_streaming() {
-            Color::Green
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .border_style(Style::new().fg(if app.is_streaming() {
+            SUCCESS
         } else {
-            Color::Cyan
-        }),
-    ));
+            BORDER_ACTIVE
+        }))
+        .title(Span::styled(
+            title,
+            Style::new().fg(if app.is_streaming() {
+                SUCCESS
+            } else {
+                ACCENT
+            }).add_modifier(Modifier::BOLD),
+        ))
+        .style(Style::new().bg(BG));
     let mut lines = vec![RtLine::from(Span::styled(
         truncate(&text, inner_w),
-        Style::new().fg(Color::White),
+        Style::new().fg(FG),
     ))];
     if app.queue.is_empty() {
         lines.push(RtLine::from(Span::styled(
             truncate(hint, inner_w),
-            Style::new().fg(Color::DarkGray),
+            Style::new().fg(MUTED),
         )));
     } else {
         let first = app.queue.front().cloned().unwrap_or_default();
@@ -627,7 +655,7 @@ fn draw_composer(f: &mut Frame, app: &App, area: Rect) {
                 &format!("⏳ {} queued · next: {}", app.queue.len(), first),
                 inner_w,
             ),
-            Style::new().fg(Color::Yellow).add_modifier(Modifier::DIM),
+            Style::new().fg(WARN).add_modifier(Modifier::DIM),
         )));
     }
     let paragraph = Paragraph::new(lines).block(block);
