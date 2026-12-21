@@ -11,6 +11,9 @@ use prism_core::agent::Tool as _;
 use prism_core::client::StreamEvent;
 use prism_core::conversations::{self, Conversation, ConversationMeta, StoredMessage};
 use prism_core::host;
+use prism_core::lifecycle::{
+    GateDecision, ToolCallPhase, ToolCallUpdate, VerificationStatus,
+};
 use prism_core::providers;
 use prism_core::settings::Connection;
 use prism_core::thinking;
@@ -46,6 +49,9 @@ pub enum Mode {
     File,
     /// The run list: live runs plus the durable ones other hosts started.
     Runs,
+    /// The tool-call lifecycle pane: proposed → validated → dispatched →
+    /// completed → verified, with gate decision, timing and verification.
+    Calls,
 }
 
 /// The workspace file tree: the bounded listing the core returns plus
@@ -194,6 +200,95 @@ impl RunsPanel {
     }
 }
 
+/// One tool call as the TUI last saw it: the latest lifecycle snapshot
+/// plus the note recorded for each phase that was reached.
+#[derive(Debug, Clone)]
+pub struct ToolCallRow {
+    pub run_id: String,
+    pub call_id: u64,
+    pub tool: String,
+    pub input: String,
+    pub phase: ToolCallPhase,
+    pub decision: GateDecision,
+    pub ok: Option<bool>,
+    pub verification: VerificationStatus,
+    pub elapsed_ms: Option<u64>,
+    pub attempt: u32,
+    pub timeout_ms: Option<u64>,
+    /// Per-phase detail, indexed by [`ToolCallPhase::index`].
+    pub details: [String; 5],
+}
+
+impl ToolCallRow {
+    fn from_update(update: &ToolCallUpdate) -> Self {
+        let mut row = ToolCallRow {
+            run_id: update.run_id.clone(),
+            call_id: update.call_id,
+            tool: update.tool.clone(),
+            input: update.input.clone(),
+            phase: ToolCallPhase::Proposed,
+            decision: GateDecision::None,
+            ok: None,
+            verification: VerificationStatus::Unverified,
+            elapsed_ms: None,
+            attempt: update.attempt,
+            timeout_ms: update.timeout_ms,
+            details: std::array::from_fn(|_| String::new()),
+        };
+        row.apply(update);
+        row
+    }
+
+    fn apply(&mut self, update: &ToolCallUpdate) {
+        let idx = update.phase.index();
+        if idx < self.phase.index() {
+            return;
+        }
+        self.phase = update.phase;
+        self.input = update.input.clone();
+        self.decision = update.decision;
+        self.ok = update.ok;
+        self.verification = update.verification;
+        self.elapsed_ms = update.elapsed_ms;
+        self.attempt = update.attempt;
+        self.timeout_ms = update.timeout_ms;
+        self.details[idx] = update.detail.clone();
+    }
+}
+
+/// All tool calls observed in this window, in proposal order, plus the
+/// row the keyboard is on. The rows are kept while the pane is closed so
+/// opening `/calls` later still shows what ran.
+#[derive(Debug, Clone, Default)]
+pub struct ToolCallsPanel {
+    pub rows: Vec<ToolCallRow>,
+    pub selected: usize,
+    pub status: String,
+}
+
+impl ToolCallsPanel {
+    /// Apply one lifecycle snapshot: update the matching call or append
+    /// a new row for its first (Proposed) update.
+    pub fn apply(&mut self, update: &ToolCallUpdate) {
+        if let Some(row) = self
+            .rows
+            .iter_mut()
+            .find(|r| r.run_id == update.run_id && r.call_id == update.call_id)
+        {
+            row.apply(update);
+        } else {
+            self.rows.push(ToolCallRow::from_update(update));
+            if self.selected >= self.rows.len() {
+                self.selected = self.rows.len().saturating_sub(1);
+            }
+        }
+    }
+
+    pub fn selected_row(&self) -> Option<&ToolCallRow> {
+        self.rows.get(self.selected)
+    }
+}
+
 /// The in-app MCP panel: every tool the configured servers advertise,
 /// the connection errors, and one directly executable call.
 #[derive(Debug, Clone)]
@@ -337,6 +432,8 @@ pub struct App {
     /// The run-list panel (`/runs`): this window's runs plus the
     /// durable ones the CLI and the desktop share.
     pub runs_panel: Option<RunsPanel>,
+    /// Tool-call lifecycle history for this window (`/calls`, Alt+L).
+    pub tool_calls: ToolCallsPanel,
     /// The machine new runs execute on: "" = this machine, else a
     /// machine id from the book.
     pub machine_id: String,
@@ -413,6 +510,7 @@ impl App {
             tree: None,
             file_view: None,
             runs_panel: None,
+            tool_calls: ToolCallsPanel::default(),
             machine_id: String::new(),
             runs: std::sync::Arc::new(prism_core::runs::RunTracker::new()),
             run_seq: 0,
@@ -661,6 +759,17 @@ impl App {
                     panel.result = Some(output);
                     panel.result_scroll = 0;
                     self.status = format!("mcp: called {tool}");
+                }
+            }
+            Event::ToolCall(update) => {
+                self.tool_calls.apply(&update);
+                if self.mode == Mode::Calls {
+                    self.status = format!(
+                        "tool calls: {} · {} {}",
+                        self.tool_calls.rows.len(),
+                        update.tool,
+                        update.phase.label().to_lowercase()
+                    );
                 }
             }
             Event::Resize(_, _) => {}
@@ -2165,6 +2274,14 @@ impl App {
                 self.mode = Mode::Runs;
                 self.status = format!("runs: {rows} · ⏎ action · Esc close");
             }
+            "calls" | "lifecycle" => {
+                let rows = self.tool_calls.rows.len();
+                if rows > 0 {
+                    self.tool_calls.selected = rows - 1;
+                }
+                self.mode = Mode::Calls;
+                self.status = format!("tool calls: {rows} · ↑/↓ move · Esc close");
+            }
             "attach" => {
                 if arg.trim().is_empty() {
                     self.push_message("system", "usage: /attach <run-id>");
@@ -2771,6 +2888,32 @@ impl App {
                     panel.refresh(&self.runs);
                 }
             }
+            // ---- the tool-call lifecycle pane ----
+            (Mode::Calls, KeyCode::Esc | KeyCode::Char('q'), _, _) => {
+                self.mode = Mode::Normal;
+                self.status = "ready".into();
+            }
+            (Mode::Calls, KeyCode::Up, false, false) => {
+                self.tool_calls.selected = self.tool_calls.selected.saturating_sub(1);
+            }
+            (Mode::Calls, KeyCode::Down, false, false) => {
+                if self.tool_calls.selected + 1 < self.tool_calls.rows.len() {
+                    self.tool_calls.selected += 1;
+                }
+            }
+            (Mode::Calls, KeyCode::PageUp, _, _) => {
+                self.tool_calls.selected = self.tool_calls.selected.saturating_sub(10);
+            }
+            (Mode::Calls, KeyCode::PageDown, _, _) => {
+                self.tool_calls.selected = (self.tool_calls.selected + 10)
+                    .min(self.tool_calls.rows.len().saturating_sub(1));
+            }
+            (Mode::Calls, KeyCode::Home, _, _) => {
+                self.tool_calls.selected = 0;
+            }
+            (Mode::Calls, KeyCode::End, _, _) => {
+                self.tool_calls.selected = self.tool_calls.rows.len().saturating_sub(1);
+            }
             (Mode::Mcp, KeyCode::Esc, _, _) => {
                 let editing = self.mcp_panel.as_ref().map(|p| p.editing).unwrap_or(false);
                 if editing {
@@ -3049,6 +3192,14 @@ impl App {
                 if let Some(meta) = self.metas.get(self.selected).cloned() {
                     self.open_conversation(&meta.id);
                 }
+            }
+            'l' | 'L' => {
+                let rows = self.tool_calls.rows.len();
+                if rows > 0 {
+                    self.tool_calls.selected = rows - 1;
+                }
+                self.mode = Mode::Calls;
+                self.status = format!("tool calls: {rows} · ↑/↓ move · Esc close");
             }
             'm' | 'M' => {
                 let next = IMode::all()
@@ -3352,7 +3503,9 @@ impl App {
 
     /// The panel that currently owns the keyboard, for the status line.
     pub fn panel_mode(&self) -> Option<Mode> {
-        if self.mcp_panel.is_some() {
+        if self.mode == Mode::Calls {
+            Some(Mode::Calls)
+        } else if self.mcp_panel.is_some() {
             Some(Mode::Mcp)
         } else if self.research_panel.is_some() {
             Some(Mode::Research)

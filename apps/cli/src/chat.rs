@@ -158,7 +158,7 @@ pub fn effective_model(settings: &Settings) -> String {
 /// via their own StepFn — loop semantics live in the core only.
 pub mod agent_job {
     use super::*;
-    use prism_core::agent::{run_agent, AgentResult, CalculatorTool, StepMessage, ToolRegistry};
+    use prism_core::agent::{AgentResult, CalculatorTool, StepMessage, ToolRegistry};
     use prism_core::native_tools::{self};
     use prism_core::runs::RunObserver;
     use prism_core::sandbox::{resolve_policy, ResolvedSandbox, SandboxPolicy};
@@ -175,6 +175,21 @@ pub mod agent_job {
         model: String,
         temperature: f32,
         max_tokens: Option<u32>,
+    }
+
+    /// Forwards each tool-call lifecycle snapshot to the UI event channel.
+    /// Detached runs have no channel (`tx: None`), so their calls are
+    /// simply not reported to a window.
+    struct EventToolObserver {
+        tx: Option<Sender<Event>>,
+    }
+
+    impl prism_core::lifecycle::ToolCallObserver for EventToolObserver {
+        fn observe(&self, update: &prism_core::lifecycle::ToolCallUpdate) {
+            if let Some(tx) = &self.tx {
+                let _ = tx.send(Event::ToolCall(update.clone()));
+            }
+        }
     }
 
     /// A live tracker and a durable file both want the transitions.
@@ -438,7 +453,8 @@ pub mod agent_job {
                 // a killed one left behind: the step counter continues
                 // rather than restarting, and the first report claims
                 // the resume so the run's record accepts it.
-                let result = prism_core::agent::run_with_strategy_resuming(
+                let tool_observer = EventToolObserver { tx: tx.clone() };
+                let result = prism_core::agent::run_with_strategy_resuming_lifecycle(
                     &task,
                     &mut step_fn,
                     &registry,
@@ -448,6 +464,7 @@ pub mod agent_job {
                     &id,
                     &observer,
                     resume_from,
+                    &tool_observer,
                 );
                 if let Some(tx) = &tx {
                     let row = runs.record(&id);
@@ -542,7 +559,20 @@ pub mod agent_job {
             let result: AgentResult = {
                 let mut step_fn =
                     |system: &str, hist: &[StepMessage]| step_impl.complete(system, hist);
-                run_agent(&task, &mut step_fn, &registry, 12, &|_, _| false)
+                let tool_observer = EventToolObserver {
+                    tx: Some(tx.clone()),
+                };
+                prism_core::agent::run_with_strategy_lifecycle(
+                    &task,
+                    &mut step_fn,
+                    &registry,
+                    12,
+                    &|_, _| false,
+                    prism_core::agent::AgentStrategy::React,
+                    &id,
+                    &prism_core::NoRunObserver,
+                    &tool_observer,
+                )
             };
             let _ = tx.send(Event::SubagentDone {
                 id,

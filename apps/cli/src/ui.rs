@@ -4,7 +4,8 @@
 //! searchable timeline with persistent scrollback, right = session
 //! details, bottom = composer + queue + keybinding hints.
 
-use crate::state::{App, Mode};
+use crate::state::{App, Mode, ToolCallRow};
+use prism_core::lifecycle::{ToolCallPhase, VerificationStatus};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 
@@ -36,10 +37,11 @@ pub const HELP_LINES: &[&str] = &[
     "research: /web <query> (DuckDuckGo or SearXNG) · /deep <query> (search + fetch + synthesize) · /multi <prompt> (every provider) · /council [single-judge|peer-vote|consensus] <prompt> · /debate [turns] <topic> · /search-provider duckduckgo|searxng [url] — results open in one scrollable panel",
     "mcp: ~/.config/prism/mcp.json (PRISM_MCP_CONFIG overrides) — \"mcpServers\" registers stdio servers as mcp__server__tool in every agent run · /mcp reports what connects · /mcp panel monitors servers and calls any tool with JSON args",
     "subagents: /agents lists the core registry (explore, security-review, bugbot, ci-investigation, browser-use, shell-ops) plus \"subagents\" entries in mcp.json · /agents spawn <name> <task> runs one in the background with its forced model and clamped tools",
-    "keys: Enter send · Esc stop/clear · Ctrl+F search (n/N navigate) · PgUp/PgDn scroll · Ctrl+T thinking · Alt+N new chat · Alt+P/K pick chat · Alt+O open · Alt+M mode · Ctrl+U clear input · Ctrl+W del word · Ctrl+C quit",
+    "keys: Enter send · Esc stop/clear · Ctrl+F search (n/N navigate) · PgUp/PgDn scroll · Ctrl+T thinking · Alt+N new chat · Alt+P/K pick chat · Alt+O open · Alt+M mode · Alt+L tool calls · Ctrl+U clear input · Ctrl+W del word · Ctrl+C quit",
     "workspace: /workspace <dir>|show|off scopes the agent's file tools and the IDE panels to one folder · /tree lists it · /open <rel> reads a file · e edits · Ctrl+S saves (a file changed on disk since it was opened is refused until re-read, or /save force)",
     "shared session: every shell attaches to one TUI server · Ctrl+G takes the keyboard (the status bar names the shell that holds it) · the server refuses a connection without its token, or from another user",
     "runs + machines: /runs lists every run (this window's plus the detached ones the CLI and the desktop share) · ⏎ on a row stops / attaches / removes it · /detach <task> hands a run to its own process so it outlives this window · /attach <id> reads a run's log · /run-stop <id> · /run-rm <id> · /machine [<id>|local] picks where new runs execute · /machines lists the SSH book",
+    "tool calls: /calls (or Alt+L) opens the tool-call lifecycle pane — PROPOSED → VALIDATED → DISPATCHED → COMPLETED → VERIFIED, with gate decision, attempt/timeout, elapsed time and independent verification status · ↑/↓ select · Esc closes",
     "plugins: /snippets.list · /snippets.add <trigger> <body> · /memory.save <type> <scope> <text> · /memory.read [day] · /memory.search <q> · /ponytail.mode <off|lite|full|ultra> · /planning.plan|plans|read|link|spec|done · /usage.show · /skills.list",
 ];
 
@@ -72,6 +74,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Mode::Tree if app.tree.is_some() => draw_tree(f, app, outer[0]),
         Mode::File if app.file_view.is_some() => draw_file(f, app, outer[0]),
         Mode::Runs if app.runs_panel.is_some() => draw_runs(f, app, outer[0]),
+        Mode::Calls => draw_tool_calls(f, app, outer[0]),
         _ => {
             draw_conversations(f, app, panes[0]);
             draw_timeline(f, app, panes[1]);
@@ -671,6 +674,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         Mode::Tree => "TREE · ",
         Mode::File => "FILE · ",
         Mode::Runs => "RUNS · ",
+        Mode::Calls => "CALLS · ",
     };
     // The scope line follows the workspace, so a run's file tools can
     // be traced to the folder they were scoped against.
@@ -889,6 +893,167 @@ fn draw_file(f: &mut Frame, app: &App, area: Rect) {
             Style::new().fg(Color::DarkGray),
         )));
         f.render_widget(status, status_area);
+    }
+}
+
+/// The tool-call lifecycle pane: calls on the left, the selected call's
+/// five stages and gate/verification details on the right.
+fn draw_tool_calls(f: &mut Frame, app: &App, area: Rect) {
+    let panel = &app.tool_calls;
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .title(Span::styled(
+            format!(" tool calls · lifecycle · {} call(s) ", panel.rows.len()),
+            Style::new().fg(ACCENT),
+        ))
+        .title_bottom(Span::styled(
+            "↑/↓ select · PgUp/PgDn move · Esc close",
+            Style::new().fg(MUTED),
+        ));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let cols =
+        Layout::horizontal([Constraint::Percentage(42), Constraint::Min(0)]).split(inner);
+    let list_width = cols[0].width.saturating_sub(2) as usize;
+
+    let height = cols[0].height.max(1) as usize;
+    let offset = panel.selected.saturating_sub(height.saturating_sub(1));
+    let items: Vec<ListItem> = if panel.rows.is_empty() {
+        vec![ListItem::new(RtLine::from(Span::styled(
+            " no tool calls yet — run /agent <task>",
+            Style::new().fg(MUTED),
+        )))]
+    } else {
+        panel
+            .rows
+            .iter()
+            .enumerate()
+            .skip(offset)
+            .take(height)
+            .map(|(i, row)| {
+                let style = if i == panel.selected {
+                    Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new().fg(phase_color(row))
+                };
+                let input = row.input.replace('\n', " ");
+                let text = format!(
+                    " {:<11} {}  {}",
+                    row.phase.label(),
+                    row.tool,
+                    truncate(&input, list_width.saturating_sub(row.tool.len() + 16))
+                );
+                ListItem::new(RtLine::from(Span::styled(text, style)))
+            })
+            .collect()
+    };
+    f.render_widget(List::new(items), cols[0]);
+
+    let width = cols[1].width.saturating_sub(2) as usize;
+    let mut rows: Vec<RtLine> = Vec::new();
+    match panel.selected_row() {
+        Some(row) => {
+            rows.push(kv("call", &format!("#{} · run {}", row.call_id, row.run_id)));
+            rows.push(kv("tool", &row.tool));
+            rows.push(kv(
+                "input",
+                &truncate(&row.input.replace('\n', " "), width.saturating_sub(10)),
+            ));
+            rows.push(kv(
+                "timing",
+                &format!(
+                    "attempt {} · elapsed {} · timeout {}",
+                    row.attempt,
+                    row.elapsed_ms
+                        .map(|ms| format!("{ms} ms"))
+                        .unwrap_or_else(|| "—".into()),
+                    row.timeout_ms
+                        .map(|ms| format!("{ms} ms"))
+                        .unwrap_or_else(|| "none".into()),
+                ),
+            ));
+            rows.push(kv("decision", row.decision.label()));
+            rows.push(RtLine::from(""));
+            rows.push(RtLine::from(Span::styled(
+                " stages",
+                Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+            )));
+            let current = row.phase.index();
+            for (i, phase) in ToolCallPhase::ALL.iter().enumerate() {
+                let reached = i <= current;
+                let style = if i == current {
+                    Style::new()
+                        .fg(phase_color(row))
+                        .add_modifier(Modifier::BOLD)
+                } else if reached {
+                    Style::new().fg(FG)
+                } else {
+                    Style::new().fg(MUTED)
+                };
+                rows.push(RtLine::from(Span::styled(
+                    format!(
+                        "  {} {:<10}",
+                        if reached { "[x]" } else { "[ ]" },
+                        phase.label()
+                    ),
+                    style,
+                )));
+                if reached && !row.details[i].is_empty() {
+                    for line in wrap_text(&row.details[i], width.saturating_sub(6)) {
+                        rows.push(RtLine::from(Span::styled(
+                            format!("       {line}"),
+                            Style::new().fg(MUTED),
+                        )));
+                    }
+                }
+            }
+            rows.push(RtLine::from(""));
+            rows.push(kv("verification", row.verification.label()));
+        }
+        None => {
+            rows.push(kv("calls", "none yet"));
+            rows.push(RtLine::from(""));
+            rows.push(RtLine::from(Span::styled(
+                "  Agent tool calls appear here as they move through the five stages.",
+                Style::new().fg(MUTED),
+            )));
+        }
+    }
+    f.render_widget(
+        Paragraph::new(rows)
+            .block(
+                Block::new()
+                    .borders(Borders::LEFT)
+                    .title(Span::styled(" detail ", Style::new().fg(ACCENT))),
+            )
+            .wrap(Wrap { trim: false }),
+        cols[1],
+    );
+}
+
+fn phase_color(row: &ToolCallRow) -> Color {
+    match row.phase {
+        ToolCallPhase::Proposed => MUTED,
+        ToolCallPhase::Validated => {
+            if row.decision.allows_execution() {
+                ACCENT
+            } else {
+                ERROR
+            }
+        }
+        ToolCallPhase::Dispatched => WARN,
+        ToolCallPhase::Completed => {
+            if row.ok == Some(true) {
+                SUCCESS
+            } else {
+                ERROR
+            }
+        }
+        ToolCallPhase::Verified => match row.verification {
+            VerificationStatus::Confirmed => SUCCESS,
+            VerificationStatus::Rejected => ERROR,
+            VerificationStatus::Unverified => WARN,
+        },
     }
 }
 

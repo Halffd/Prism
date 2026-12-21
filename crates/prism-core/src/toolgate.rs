@@ -15,7 +15,10 @@
 //!   stable, actionable `detail()` the model can act on (retry with a
 //!   different path vs. ask for permission vs. stop).
 
-use crate::agent::ToolRegistry;
+use crate::agent::{Permission, ToolRegistry};
+use crate::lifecycle::{
+    GateDecision, ToolCallObserver, ToolCallPhase, ToolCallUpdate, VerificationStatus,
+};
 
 /// Catalog entry for one advertised tool.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -204,6 +207,18 @@ impl ToolErrorKind {
         }
     }
 
+    /// Short status label for a lifecycle row.
+    pub fn label(self) -> &'static str {
+        match self {
+            ToolErrorKind::NotRecognized => "unknown tool",
+            ToolErrorKind::PermissionDenied => "permission denied",
+            ToolErrorKind::InvalidInput => "invalid input",
+            ToolErrorKind::NotFound => "target not found",
+            ToolErrorKind::Environment => "environment error",
+            ToolErrorKind::None => "ok",
+        }
+    }
+
     /// The closed, actionable reason text appended to observations
     /// (`mcp-tool-error-text-reason`).
     pub fn detail(self) -> Option<&'static str> {
@@ -234,8 +249,8 @@ pub fn detail_of(kind: ToolErrorKind) -> Option<&'static str> {
     kind.detail()
 }
 
-/// The full gated execution path: repair → clamp → (caller-provided
-/// execute) → classify + detail. Kept dependency-free so surfaces (CLI,
+/// The full gated execution path: clamp → repair → permission gate →
+/// execute → classify + detail. Kept dependency-free so surfaces (CLI,
 /// Slint, wasm, TS mirror) can adopt the same order.
 pub fn gated_execute(
     registry: &ToolRegistry,
@@ -244,11 +259,85 @@ pub fn gated_execute(
     raw_input: &str,
     ask: &dyn Fn(&str, &str) -> bool,
 ) -> String {
+    let update = ToolCallUpdate::proposed("", 0, tool, raw_input);
+    gated_execute_observed(
+        registry,
+        advertised,
+        tool,
+        raw_input,
+        ask,
+        update,
+        &crate::lifecycle::NoToolCallObserver,
+    )
+}
+
+/// [`gated_execute`], reporting every transition from `Validated`
+/// through `Verified` to `observer`.
+///
+/// `proposed` is the snapshot the caller already emitted for
+/// `ToolCallPhase::Proposed` (or a plain [`ToolCallUpdate::proposed`]
+/// when the caller does not report that phase). The call stops at
+/// `Validated` when the gate refuses it; otherwise `Dispatched`,
+/// `Completed` and `Verified` follow in order. The returned observation
+/// text is exactly what [`gated_execute`] returns.
+pub fn gated_execute_observed(
+    registry: &ToolRegistry,
+    advertised: &AdvertisedTools,
+    tool: &str,
+    raw_input: &str,
+    ask: &dyn Fn(&str, &str) -> bool,
+    mut update: ToolCallUpdate,
+    observer: &dyn ToolCallObserver,
+) -> String {
     if let Err(clamped) = clamp_advertised_tools(advertised, tool) {
+        observer.observe(&update.refused(GateDecision::Clamped, clamped.clone()));
         return clamped;
     }
     let repaired = repair_tool_input(raw_input);
-    let mut observation = registry.execute(tool, &repaired.input, ask);
+    update.input = repaired.input.clone();
+
+    // Validation: the permission gate is part of validation, so an ask
+    // denied here never reaches DISPATCHED.
+    match registry.permission(tool) {
+        Permission::Deny => {
+            let observation =
+                format!("[{tool}] Permission denied: this tool is blocked. Continue without it.");
+            observer.observe(&update.refused(GateDecision::PolicyDenied, "blocked by policy"));
+            return observation;
+        }
+        Permission::Ask => {
+            if !ask(tool, &repaired.input) {
+                let observation =
+                    format!("[{tool}] Permission denied by user. Continue without it.");
+                observer.observe(&update.refused(GateDecision::AskDenied, "denied by user"));
+                return observation;
+            }
+            update.decision = GateDecision::AskApproved;
+        }
+        Permission::Allow => update.decision = GateDecision::Allowed,
+    }
+    update.phase = ToolCallPhase::Validated;
+    update.ok = Some(true);
+    update.detail = update.decision.label().to_string();
+    observer.observe(&update);
+
+    update.phase = ToolCallPhase::Dispatched;
+    observer.observe(&update);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let started = std::time::Instant::now();
+    let mut observation = registry.run_tool(tool, &repaired.input);
+    let elapsed_ms = {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Some(started.elapsed().as_millis() as u64)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
+    };
+
     let kind = ToolErrorKind::from_observation(&observation);
     if let Some(reason) = kind.detail() {
         observation.push_str(&format!(
@@ -260,6 +349,33 @@ pub fn gated_execute(
             }
         ));
     }
+
+    update.phase = ToolCallPhase::Completed;
+    update.ok = Some(kind == ToolErrorKind::None);
+    update.elapsed_ms = elapsed_ms;
+    update.detail = kind.label().to_string();
+    observer.observe(&update);
+
+    // Independent verification is a separate step: completion is not
+    // proof the intended effect happened. With no verifier installed the
+    // status is explicitly Unverified rather than silently Confirmed.
+    match observer.verify(&update) {
+        Some(outcome) => {
+            update.verification = if outcome.confirmed {
+                VerificationStatus::Confirmed
+            } else {
+                VerificationStatus::Rejected
+            };
+            update.detail = outcome.detail;
+        }
+        None => {
+            update.verification = VerificationStatus::Unverified;
+            update.detail = "no independent verifier".into();
+        }
+    }
+    update.phase = ToolCallPhase::Verified;
+    observer.observe(&update);
+
     observation
 }
 

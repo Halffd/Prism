@@ -39,6 +39,8 @@ pub enum Event {
         tool: String,
         output: String,
     },
+    /// One tool-call lifecycle transition from an agent run.
+    ToolCall(prism_core::lifecycle::ToolCallUpdate),
     /// A research job finished (web, deep search, multi-send, council,
     /// debate). `body` is already formatted by the shared core helper.
     Research { title: String, body: String },

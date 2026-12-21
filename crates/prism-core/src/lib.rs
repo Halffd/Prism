@@ -53,6 +53,7 @@ pub mod context;
 pub mod conversations;
 #[cfg(feature = "native-transport")]
 pub mod host;
+pub mod lifecycle;
 pub mod local;
 pub mod machines;
 #[cfg(feature = "native-transport")]
@@ -69,6 +70,7 @@ pub mod prompt_picker;
 pub mod providers;
 pub mod rag;
 pub mod runs;
+pub use runs::NoRunObserver;
 pub mod sandbox;
 pub mod search;
 pub mod session;

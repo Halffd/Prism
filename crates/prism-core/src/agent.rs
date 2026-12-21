@@ -11,6 +11,7 @@
 //! response mapping), so the loop is testable without any provider and
 //! WASM hosts can drive it from JS.
 
+use crate::lifecycle::{GateDecision, ToolCallObserver, ToolCallUpdate};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -248,7 +249,7 @@ impl ToolRegistry {
         }
     }
 
-    fn run_tool(&self, name: &str, input: &str) -> String {
+    pub(crate) fn run_tool(&self, name: &str, input: &str) -> String {
         match self.get(name) {
             Some(t) => t.execute(input),
             None => format!("Tool \"{name}\" is not a recognized tool. Input: \"{input}\""),
@@ -540,6 +541,36 @@ pub fn run_with_strategy_observed(
     )
 }
 
+/// Run with a lifecycle observer for every tool call.
+///
+/// Like [`run_with_strategy_observed`], and additionally reports each
+/// tool call's `PROPOSED -> VALIDATED -> DISPATCHED -> COMPLETED ->
+/// VERIFIED` transitions to `tool_observer`.
+pub fn run_with_strategy_lifecycle(
+    task: &str,
+    step_fn: &mut StepFn,
+    registry: &ToolRegistry,
+    max_steps: usize,
+    ask: &dyn Fn(&str, &str) -> bool,
+    strategy: AgentStrategy,
+    id: &str,
+    observer: &dyn crate::runs::RunObserver,
+    tool_observer: &dyn ToolCallObserver,
+) -> AgentResult {
+    run_with_strategy_resuming_lifecycle(
+        task,
+        step_fn,
+        registry,
+        max_steps,
+        ask,
+        strategy,
+        id,
+        observer,
+        0,
+        tool_observer,
+    )
+}
+
 /// [`run_with_strategy_observed`], continuing a run that was
 /// interrupted (see `resume_from`).
 ///
@@ -558,6 +589,33 @@ pub fn run_with_strategy_resuming(
     id: &str,
     observer: &dyn crate::runs::RunObserver,
     resume_from: usize,
+) -> AgentResult {
+    run_with_strategy_resuming_lifecycle(
+        task,
+        step_fn,
+        registry,
+        max_steps,
+        ask,
+        strategy,
+        id,
+        observer,
+        resume_from,
+        &crate::lifecycle::NoToolCallObserver,
+    )
+}
+
+/// [`run_with_strategy_resuming`] with a tool-call lifecycle observer.
+pub fn run_with_strategy_resuming_lifecycle(
+    task: &str,
+    step_fn: &mut StepFn,
+    registry: &ToolRegistry,
+    max_steps: usize,
+    ask: &dyn Fn(&str, &str) -> bool,
+    strategy: AgentStrategy,
+    id: &str,
+    observer: &dyn crate::runs::RunObserver,
+    resume_from: usize,
+    tool_observer: &dyn ToolCallObserver,
 ) -> AgentResult {
     use std::cell::Cell;
     use std::rc::Rc;
@@ -617,10 +675,18 @@ pub fn run_with_strategy_resuming(
     };
     let mut boxed: Box<StepFn> = Box::new(counting_step);
     let result = match strategy {
-        AgentStrategy::React => run_react(task, &mut boxed, registry, max_steps, ask_ref),
-        AgentStrategy::PlanAndExecute => {
-            run_plan_and_execute(task, &mut boxed, registry, max_steps, ask_ref)
+        AgentStrategy::React => {
+            run_react(task, &mut boxed, registry, max_steps, ask_ref, id, tool_observer)
         }
+        AgentStrategy::PlanAndExecute => run_plan_and_execute(
+            task,
+            &mut boxed,
+            registry,
+            max_steps,
+            ask_ref,
+            id,
+            tool_observer,
+        ),
     };
     let detail = result.error.clone().unwrap_or_else(|| result.answer.clone());
     observer.observe(id, crate::runs::RunUpdate::done(task, step.get(), detail));
@@ -633,6 +699,8 @@ fn run_react(
     registry: &ToolRegistry,
     max_steps: usize,
     ask: &dyn Fn(&str, &str) -> bool,
+    run_id: &str,
+    tool_observer: &dyn ToolCallObserver,
 ) -> AgentResult {
     /// The trust provenance of one tool call's output, so the
     /// observation it produces is labelled with the class it deserves.
@@ -650,6 +718,7 @@ fn run_react(
     // handler.
     let advertised = crate::toolgate::AdvertisedTools::from_registry(registry);
     let mut repetition = RepetitionGuard::default();
+    let mut call_seq: u64 = 0;
 
     for _ in 0..max_steps {
         let raw = match step_fn(&system, &history) {
@@ -697,11 +766,21 @@ fn run_react(
             };
         }
 
+        call_seq += 1;
+        let proposed = ToolCallUpdate::proposed(
+            run_id,
+            call_seq,
+            &decision.action,
+            &decision.action_input,
+        );
+        tool_observer.observe(&proposed);
+
         // Stop before a third identical call reaches a tool or the model
         // again. The model call for this turn already happened; executing
         // it would only burn another tool invocation and another turn.
         if repetition.observe(&decision.thought, &decision.action, &decision.action_input) {
             let message = repetition.error_message();
+            tool_observer.observe(&proposed.refused(GateDecision::Repetition, message.clone()));
             steps.push(AgentStep {
                 thought: decision.thought.clone(),
                 action: "Repetition Detector".into(),
@@ -717,12 +796,14 @@ fn run_react(
             };
         }
 
-        let observation = crate::toolgate::gated_execute(
+        let observation = crate::toolgate::gated_execute_observed(
             registry,
             &advertised,
             &decision.action,
             &decision.action_input,
             ask,
+            proposed,
+            tool_observer,
         );
         steps.push(AgentStep {
             thought: decision.thought.clone(),
@@ -868,11 +949,15 @@ fn run_plan_and_execute(
     registry: &ToolRegistry,
     max_steps: usize,
     ask: &dyn Fn(&str, &str) -> bool,
+    run_id: &str,
+    tool_observer: &dyn ToolCallObserver,
 ) -> AgentResult {
     let system = PLAN_SYSTEM.replace("{tools}", &registry.descriptions());
+    let advertised = crate::toolgate::AdvertisedTools::from_registry(registry);
     let mut steps: Vec<AgentStep> = Vec::new();
     let mut used = 0usize;
     let mut repetition = RepetitionGuard::default();
+    let mut call_seq: u64 = 0;
     let mut spend = || -> bool {
         used += 1;
         used <= max_steps
@@ -975,8 +1060,17 @@ fn run_plan_and_execute(
                 step_done = true;
                 continue;
             }
+            call_seq += 1;
+            let proposed = ToolCallUpdate::proposed(
+                run_id,
+                call_seq,
+                &decision.action,
+                &decision.action_input,
+            );
+            tool_observer.observe(&proposed);
             if repetition.observe(&decision.thought, &decision.action, &decision.action_input) {
                 let message = repetition.error_message();
+                tool_observer.observe(&proposed.refused(GateDecision::Repetition, message.clone()));
                 steps.push(AgentStep {
                     thought: decision.thought.clone(),
                     action: "Repetition Detector".into(),
@@ -991,7 +1085,15 @@ fn run_plan_and_execute(
                     error: Some(message),
                 };
             }
-            let observation = registry.execute(&decision.action, &decision.action_input, ask);
+            let observation = crate::toolgate::gated_execute_observed(
+                registry,
+                &advertised,
+                &decision.action,
+                &decision.action_input,
+                ask,
+                proposed,
+                tool_observer,
+            );
             steps.push(AgentStep {
                 thought: decision.thought.clone(),
                 action: decision.action.clone(),
