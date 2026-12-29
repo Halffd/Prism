@@ -401,11 +401,12 @@ fn alt_m_cycles_modes_and_wraps() {
         prism_cli::state::IMode::Creative,
         prism_cli::state::IMode::Daemon,
         prism_cli::state::IMode::Generative,
+        prism_cli::state::IMode::Shell,
     ] {
         app.handle_key(alt_m, &tx);
         assert_eq!(app.imode, expected);
     }
-    // Sixth wrap back to Chat.
+    // Seventh wrap back to Chat.
     app.handle_key(alt_m, &tx);
     assert_eq!(app.imode, prism_cli::state::IMode::Chat);
 }
